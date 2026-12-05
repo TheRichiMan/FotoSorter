@@ -1,0 +1,23 @@
+# Virtuální prostředí a cache Pythonu
+.venv/
+venv/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Sestavení PyInstaller (přenosné .exe patří do GitHub Releases, ne do gitu)
+build/
+dist/
+*.spec
+
+# Lokální uživatelské nastavení a dočasné soubory
+nastaveni.json
+_selftest_ok.txt
+.fototridic_posledni_akce.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,1177 @@
+"""Jednoduché české grafické rozhraní pro FotoTřídič — 100% offline, bez AI."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import sys
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from typing import Dict, List, Optional
+
+from .cleaner import format_file_size
+from .cleaner_tab import DuplicateCleanerTab
+from .sorter import (
+    ALBUM_MODE_LABELS,
+    LOCATION_FORMAT_LABELS,
+    PRIMARY_MODE_LABELS,
+    RENAME_MODE_LABELS,
+    TIME_FORMAT_LABELS,
+    UNDO_FILENAME,
+    ExecutionResult,
+    PlannedAction,
+    SortConfig,
+    SortPlan,
+    build_sort_plan,
+    check_disk_space,
+    execute_sort_plan,
+    export_plan_to_csv,
+    parse_user_date,
+    preview_example_paths,
+    preview_other_example,
+    undo_last_run,
+)
+
+APP_TITLE = "FotoTřídič — Offline třídění fotek bez AI"
+
+
+def _get_app_dir() -> Path:
+    """Vrátí složku vedle .exe (přenositelné na flashce) nebo kořen projektu."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def _get_resource_path(rel_path: str) -> Path:
+    """Najde přibalený soubor (např. ikonu) v PyInstaller bundle i při vývoji."""
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+    return base / rel_path
+
+
+SETTINGS_FILE = _get_app_dir() / "nastaveni.json"
+ICON_FILE = _get_resource_path("assets/fototridic.ico")
+
+
+def _enable_dpi_awareness() -> None:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+
+class FotoTridicApp(tk.Tk):
+    def __init__(self) -> None:
+        _enable_dpi_awareness()
+        super().__init__()
+        self.title(APP_TITLE)
+        self.geometry("1040x840")
+        self.minsize(930, 760)
+        self.configure(bg="#F3F5F8")
+        if ICON_FILE.exists():
+            try:
+                self.iconbitmap(str(ICON_FILE))
+            except Exception:
+                pass
+
+        self._worker_thread: Optional[threading.Thread] = None
+        self._cancel_event = threading.Event()
+        self._current_plan: Optional[SortPlan] = None
+        self._last_undo_journal: Optional[Path] = None
+
+        self._setup_styles()
+        self._init_vars()
+        self._build_ui()
+        self._load_settings()
+        self._on_options_changed()
+
+    # ------------------------------------------------------------------ Styl
+    def _setup_styles(self) -> None:
+        style = ttk.Style(self)
+        for theme in ("vista", "clam", "default"):
+            if theme in style.theme_names():
+                style.theme_use(theme)
+                break
+
+        style.configure(".", font=("Segoe UI", 9))
+        style.configure("TFrame", background="#F3F5F8")
+        style.configure("Card.TFrame", background="#FFFFFF")
+        style.configure("TLabelframe", background="#FFFFFF", borderwidth=1, relief="solid")
+        style.configure(
+            "TLabelframe.Label",
+            background="#FFFFFF",
+            foreground="#1F2937",
+            font=("Segoe UI", 10, "bold"),
+        )
+        style.configure("TLabel", background="#F3F5F8", foreground="#1F2937")
+        style.configure("Card.TLabel", background="#FFFFFF", foreground="#1F2937")
+        style.configure("Muted.TLabel", background="#FFFFFF", foreground="#5B6573", font=("Segoe UI", 9))
+        style.configure("TRadiobutton", background="#FFFFFF", foreground="#1F2937")
+        style.configure("TCheckbutton", background="#FFFFFF", foreground="#1F2937")
+        style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"), padding=(14, 7))
+        style.configure("Action.TButton", font=("Segoe UI", 10), padding=(12, 7))
+        style.configure("Treeview", rowheight=24, font=("Segoe UI", 9))
+        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
+
+    # ------------------------------------------------------------------ Proměnné
+    def _init_vars(self) -> None:
+        self.var_source = tk.StringVar()
+        self.var_dest = tk.StringVar()
+        self.var_recursive = tk.BooleanVar(value=True)
+        self.var_include_videos = tk.BooleanVar(value=True)
+        self.var_scan_existing = tk.BooleanVar(value=True)
+
+        self.var_primary_mode = tk.StringVar(value="time")
+        self.var_time_format_label = tk.StringVar(value=TIME_FORMAT_LABELS["Y/YM"])
+        self.var_location_format_label = tk.StringVar(value=LOCATION_FORMAT_LABELS["country/city"])
+        self.var_no_gps_label = tk.StringVar(value="Složka Bez_polohy")
+        self.var_rename_label = tk.StringVar(value=RENAME_MODE_LABELS["keep"])
+        self.var_album_label = tk.StringVar(value=ALBUM_MODE_LABELS["subfolder"])
+        self.var_mtime_fallback = tk.BooleanVar(value=True)
+        self.var_skip_small = tk.BooleanVar(value=False)
+        self.var_pair_sidecars = tk.BooleanVar(value=True)
+        self.var_date_from = tk.StringVar(value="")
+        self.var_date_to = tk.StringVar(value="")
+
+        self.var_dup_mode = tk.StringVar(value="exact")
+        self.var_visual_threshold = tk.IntVar(value=4)
+        self.var_dup_action = tk.StringVar(value="subfolder")
+        self.var_dup_folder = tk.StringVar(value="duplikáty")
+        self.var_move_other = tk.BooleanVar(value=True)
+        self.var_other_folder = tk.StringVar(value="Ostatní_soubory")
+
+        self.var_operation = tk.StringVar(value="copy")
+        self.var_remove_empty = tk.BooleanVar(value=False)
+
+        self.var_example_orig = tk.StringVar()
+        self.var_example_dup = tk.StringVar()
+        self.var_example_other = tk.StringVar()
+        self.var_status = tk.StringVar(value="Připraveno. Vyber zdrojovou a cílovou složku.")
+        self.var_filter = tk.StringVar(value="all")
+
+        # Mapy label -> klíč
+        self._time_label_to_key: Dict[str, str] = {v: k for k, v in TIME_FORMAT_LABELS.items()}
+        self._loc_label_to_key: Dict[str, str] = {v: k for k, v in LOCATION_FORMAT_LABELS.items()}
+        self._rename_label_to_key: Dict[str, str] = {v: k for k, v in RENAME_MODE_LABELS.items()}
+        self._album_label_to_key: Dict[str, str] = {v: k for k, v in ALBUM_MODE_LABELS.items()}
+        self._no_gps_label_to_key: Dict[str, str] = {
+            "Složka Bez_polohy": "folder",
+            "Bez polohy zařadit podle data (nebo vynechat podsložku)": "date_fallback",
+        }
+        self._no_gps_key_to_label: Dict[str, str] = {v: k for k, v in self._no_gps_label_to_key.items()}
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self) -> None:
+        # Hlavička
+        header = tk.Frame(self, bg="#1E3A5F", height=54)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+
+        tk.Label(
+            header,
+            text="  FotoTřídič",
+            bg="#1E3A5F",
+            fg="#FFFFFF",
+            font=("Segoe UI", 14, "bold"),
+        ).pack(side="left", padx=(12, 8), pady=10)
+
+        tk.Label(
+            header,
+            text="Třídění fotek podle času, polohy a chytré řešení duplikátů",
+            bg="#1E3A5F",
+            fg="#CBD5E1",
+            font=("Segoe UI", 10),
+        ).pack(side="left", pady=12)
+
+        badge = tk.Label(
+            header,
+            text="  100% OFFLINE  •  BEZ AI  ",
+            bg="#15803D",
+            fg="#FFFFFF",
+            font=("Segoe UI", 9, "bold"),
+            padx=8,
+            pady=3,
+        )
+        badge.pack(side="right", padx=16, pady=14)
+
+        # Notebook se třemi záložkami
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True, padx=14, pady=(10, 6))
+
+        self.tab_settings = ttk.Frame(self.notebook)
+        self.tab_preview = ttk.Frame(self.notebook)
+        self.tab_cleaner = DuplicateCleanerTab(
+            self.notebook,
+            get_default_folder=lambda: self.var_dest.get() or self.var_source.get(),
+            get_dup_folder_name=lambda: self.var_dup_folder.get().strip() or "duplikáty",
+            get_include_videos=lambda: self.var_include_videos.get(),
+            set_status=lambda msg: self.var_status.set(msg),
+            set_progress=lambda pct: self.progress.configure(value=max(0, min(100, pct))),
+        )
+        self.notebook.add(self.tab_settings, text="  1. Nastavení třídění  ")
+        self.notebook.add(self.tab_preview, text="  2. Náhled a výsledky  ")
+        self.notebook.add(self.tab_cleaner, text="  3. Promazat duplikáty  ")
+
+        self._build_settings_tab()
+        self._build_preview_tab()
+        self._build_bottom_bar()
+
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+        self.bind("<Key>", self._on_global_key)
+
+    def _build_settings_tab(self) -> None:
+        parent = self.tab_settings
+
+        # --- Karta 1: Složky ---
+        card_folders = ttk.LabelFrame(parent, text="  Složky  ", padding=(12, 8))
+        card_folders.pack(fill="x", padx=6, pady=(8, 6))
+        card_folders.columnconfigure(1, weight=1)
+
+        ttk.Label(card_folders, text="Zdrojová složka (odkud):", style="Card.TLabel").grid(
+            row=0, column=0, sticky="w", pady=4, padx=(0, 8)
+        )
+        ttk.Entry(card_folders, textvariable=self.var_source).grid(row=0, column=1, sticky="ew", pady=4)
+        ttk.Button(card_folders, text="Vybrat…", command=self._browse_source).grid(
+            row=0, column=2, padx=(8, 0), pady=4
+        )
+
+        ttk.Label(card_folders, text="Cílová složka (kam):", style="Card.TLabel").grid(
+            row=1, column=0, sticky="w", pady=4, padx=(0, 8)
+        )
+        ttk.Entry(card_folders, textvariable=self.var_dest).grid(row=1, column=1, sticky="ew", pady=4)
+        ttk.Button(card_folders, text="Vybrat…", command=self._browse_dest).grid(
+            row=1, column=2, padx=(8, 0), pady=4
+        )
+
+        opts_row = ttk.Frame(card_folders, style="Card.TFrame")
+        opts_row.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 2))
+        ttk.Checkbutton(opts_row, text="Procházet i podsložky", variable=self.var_recursive).pack(
+            side="left", padx=(0, 14)
+        )
+        ttk.Checkbutton(opts_row, text="Zahrnout videa (MP4, MOV…)", variable=self.var_include_videos).pack(
+            side="left", padx=(0, 14)
+        )
+        ttk.Checkbutton(
+            opts_row,
+            text="Párovat sidecar (.xmp, .aae)",
+            variable=self.var_pair_sidecars,
+        ).pack(side="left", padx=(0, 14))
+        ttk.Checkbutton(
+            opts_row,
+            text="Přeskočit miniatury (< 15 KB)",
+            variable=self.var_skip_small,
+        ).pack(side="left")
+
+        opts_row2 = ttk.Frame(card_folders, style="Card.TFrame")
+        opts_row2.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(3, 2))
+        ttk.Checkbutton(
+            opts_row2,
+            text="Porovnat duplikáty i s již existujícími fotkami v cíli",
+            variable=self.var_scan_existing,
+        ).pack(side="left", padx=(0, 18))
+
+        ttk.Label(opts_row2, text="Období (volitelně):  Od", style="Card.TLabel").pack(side="left", padx=(0, 4))
+        ttk.Entry(opts_row2, textvariable=self.var_date_from, width=11).pack(side="left")
+        ttk.Label(opts_row2, text="Do", style="Card.TLabel").pack(side="left", padx=(8, 4))
+        ttk.Entry(opts_row2, textvariable=self.var_date_to, width=11).pack(side="left")
+        ttk.Button(
+            opts_row2,
+            text="✕",
+            width=3,
+            command=lambda: (self.var_date_from.set(""), self.var_date_to.set("")),
+        ).pack(side="left", padx=(4, 6))
+        ttk.Label(opts_row2, text="(např. 2024 nebo 1.5.2024)", style="Muted.TLabel").pack(side="left")
+
+        # --- Karta 2: Způsob řazení ---
+        card_order = ttk.LabelFrame(parent, text="  Jak fotky roztřídit do složek  ", padding=(12, 8))
+        card_order.pack(fill="x", padx=6, pady=6)
+        card_order.columnconfigure(1, weight=1)
+        card_order.columnconfigure(3, weight=1)
+
+        mode_row = ttk.Frame(card_order, style="Card.TFrame")
+        mode_row.grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 8))
+        ttk.Label(mode_row, text="Režim:", style="Card.TLabel", font=("Segoe UI", 9, "bold")).pack(
+            side="left", padx=(0, 12)
+        )
+        for key, label in PRIMARY_MODE_LABELS.items():
+            ttk.Radiobutton(
+                mode_row,
+                text=label,
+                value=key,
+                variable=self.var_primary_mode,
+                command=self._on_options_changed,
+            ).pack(side="left", padx=(0, 16))
+
+        ttk.Label(card_order, text="Rozdělení času:", style="Card.TLabel").grid(
+            row=1, column=0, sticky="w", pady=4, padx=(0, 8)
+        )
+        self.combo_time = ttk.Combobox(
+            card_order,
+            textvariable=self.var_time_format_label,
+            values=list(TIME_FORMAT_LABELS.values()),
+            state="readonly",
+            width=42,
+        )
+        self.combo_time.grid(row=1, column=1, sticky="ew", pady=4, padx=(0, 18))
+        self.combo_time.bind("<<ComboboxSelected>>", lambda _e: self._on_options_changed())
+
+        ttk.Label(card_order, text="Rozdělení polohy:", style="Card.TLabel").grid(
+            row=1, column=2, sticky="w", pady=4, padx=(0, 8)
+        )
+        self.combo_loc = ttk.Combobox(
+            card_order,
+            textvariable=self.var_location_format_label,
+            values=list(LOCATION_FORMAT_LABELS.values()),
+            state="readonly",
+            width=30,
+        )
+        self.combo_loc.grid(row=1, column=3, sticky="ew", pady=4)
+        self.combo_loc.bind("<<ComboboxSelected>>", lambda _e: self._on_options_changed())
+
+        ttk.Label(card_order, text="Fotka bez GPS:", style="Card.TLabel").grid(
+            row=2, column=0, sticky="w", pady=4, padx=(0, 8)
+        )
+        self.combo_no_gps = ttk.Combobox(
+            card_order,
+            textvariable=self.var_no_gps_label,
+            values=list(self._no_gps_label_to_key.keys()),
+            state="readonly",
+        )
+        self.combo_no_gps.grid(row=2, column=1, sticky="ew", pady=4, padx=(0, 18))
+        self.combo_no_gps.bind("<<ComboboxSelected>>", lambda _e: self._on_options_changed())
+
+        ttk.Checkbutton(
+            card_order,
+            text="Bez EXIF/názvu použít datum úpravy souboru (jinak složka Bez_data)",
+            variable=self.var_mtime_fallback,
+        ).grid(row=2, column=2, columnspan=2, sticky="w", pady=4)
+
+        ttk.Label(card_order, text="Přejmenování:", style="Card.TLabel").grid(
+            row=3, column=0, sticky="w", pady=4, padx=(0, 8)
+        )
+        self.combo_rename = ttk.Combobox(
+            card_order,
+            textvariable=self.var_rename_label,
+            values=list(RENAME_MODE_LABELS.values()),
+            state="readonly",
+        )
+        self.combo_rename.grid(row=3, column=1, sticky="ew", pady=4, padx=(0, 18))
+        self.combo_rename.bind("<<ComboboxSelected>>", lambda _e: self._on_options_changed())
+
+        ttk.Label(card_order, text="Specifické složky:", style="Card.TLabel").grid(
+            row=3, column=2, sticky="w", pady=4, padx=(0, 8)
+        )
+        self.combo_album = ttk.Combobox(
+            card_order,
+            textvariable=self.var_album_label,
+            values=list(ALBUM_MODE_LABELS.values()),
+            state="readonly",
+        )
+        self.combo_album.grid(row=3, column=3, sticky="ew", pady=4)
+        self.combo_album.bind("<<ComboboxSelected>>", lambda _e: self._on_options_changed())
+
+        # Živý náhled výsledné cesty
+        preview_box = tk.Frame(card_order, bg="#EEF4FB", highlightbackground="#C5D7EC", highlightthickness=1)
+        preview_box.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(10, 2))
+
+        tk.Label(
+            preview_box,
+            text="Ukázka výsledné struktury:",
+            bg="#EEF4FB",
+            fg="#1E3A5F",
+            font=("Segoe UI", 9, "bold"),
+        ).grid(row=0, column=0, sticky="w", padx=10, pady=(6, 2), columnspan=2)
+
+        tk.Label(preview_box, text="Originál:", bg="#EEF4FB", fg="#334155", font=("Segoe UI", 9)).grid(
+            row=1, column=0, sticky="w", padx=(10, 6), pady=1
+        )
+        tk.Label(
+            preview_box,
+            textvariable=self.var_example_orig,
+            bg="#EEF4FB",
+            fg="#0F172A",
+            font=("Consolas", 10),
+        ).grid(row=1, column=1, sticky="w", pady=1)
+
+        tk.Label(preview_box, text="Duplikát:", bg="#EEF4FB", fg="#334155", font=("Segoe UI", 9)).grid(
+            row=2, column=0, sticky="w", padx=(10, 6), pady=1
+        )
+        tk.Label(
+            preview_box,
+            textvariable=self.var_example_dup,
+            bg="#EEF4FB",
+            fg="#9A3412",
+            font=("Consolas", 10),
+        ).grid(row=2, column=1, sticky="w", pady=1)
+
+        tk.Label(preview_box, text="Ostatní:", bg="#EEF4FB", fg="#334155", font=("Segoe UI", 9)).grid(
+            row=3, column=0, sticky="w", padx=(10, 6), pady=(1, 6)
+        )
+        tk.Label(
+            preview_box,
+            textvariable=self.var_example_other,
+            bg="#EEF4FB",
+            fg="#1D4ED8",
+            font=("Consolas", 10),
+        ).grid(row=3, column=1, sticky="w", pady=(1, 6))
+
+        # --- Spodní řada: dvě karty vedle sebe (Duplikáty | Způsob provedení) ---
+        bottom_cards = ttk.Frame(parent)
+        bottom_cards.pack(fill="both", expand=True, padx=6, pady=6)
+        bottom_cards.columnconfigure(0, weight=3)
+        bottom_cards.columnconfigure(1, weight=2)
+
+        # Karta 3: Duplikáty
+        card_dups = ttk.LabelFrame(bottom_cards, text="  Duplikáty (bez AI)  ", padding=(12, 8))
+        card_dups.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+
+        ttk.Radiobutton(
+            card_dups,
+            text="Jen 100% totožné soubory (SHA-256 – nejrychlejší, nulové riziko omylu)",
+            value="exact",
+            variable=self.var_dup_mode,
+            command=self._on_options_changed,
+        ).pack(anchor="w", pady=2)
+
+        vis_row = ttk.Frame(card_dups, style="Card.TFrame")
+        vis_row.pack(fill="x", pady=2)
+        ttk.Radiobutton(
+            vis_row,
+            text="Totožné + vizuálně shodné fotky (matematický dHash – např. zmenšené kopie)",
+            value="exact_and_visual",
+            variable=self.var_dup_mode,
+            command=self._on_options_changed,
+        ).pack(side="left")
+
+        thresh_row = ttk.Frame(card_dups, style="Card.TFrame")
+        thresh_row.pack(fill="x", padx=(24, 0), pady=(0, 6))
+        ttk.Label(thresh_row, text="Tolerance dHash (0 = nejpřísnější, 4 = doporučeno):", style="Muted.TLabel").pack(
+            side="left", padx=(0, 8)
+        )
+        self.spin_thresh = ttk.Spinbox(
+            thresh_row,
+            from_=0,
+            to=8,
+            width=4,
+            textvariable=self.var_visual_threshold,
+            state="readonly",
+        )
+        self.spin_thresh.pack(side="left")
+
+        ttk.Separator(card_dups, orient="horizontal").pack(fill="x", pady=6)
+
+        act_row = ttk.Frame(card_dups, style="Card.TFrame")
+        act_row.pack(fill="x", pady=2)
+        ttk.Radiobutton(
+            act_row,
+            text="Zařadit do podsložky u originálu:",
+            value="subfolder",
+            variable=self.var_dup_action,
+            command=self._on_options_changed,
+        ).pack(side="left")
+        self.entry_dup_folder = ttk.Entry(act_row, textvariable=self.var_dup_folder, width=16)
+        self.entry_dup_folder.pack(side="left", padx=(8, 0))
+        self.var_dup_folder.trace_add("write", lambda *_: self._update_live_preview())
+
+        ttk.Radiobutton(
+            card_dups,
+            text="Duplikáty přeskočit (neukládat do cíle)",
+            value="skip",
+            variable=self.var_dup_action,
+            command=self._on_options_changed,
+        ).pack(anchor="w", pady=(4, 0))
+
+        # Karta 4: Operace (Kopírovat vs Přesunout)
+        card_op = ttk.LabelFrame(bottom_cards, text="  Způsob provedení  ", padding=(12, 8))
+        card_op.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+
+        ttk.Radiobutton(
+            card_op,
+            text="Kopírovat (doporučeno – původní fotky zůstanou)",
+            value="copy",
+            variable=self.var_operation,
+            command=self._on_options_changed,
+        ).pack(anchor="w", pady=3)
+
+        ttk.Radiobutton(
+            card_op,
+            text="Přesunout (přemístí soubory do cílové struktury)",
+            value="move",
+            variable=self.var_operation,
+            command=self._on_options_changed,
+        ).pack(anchor="w", pady=3)
+
+        self.chk_remove_empty = ttk.Checkbutton(
+            card_op,
+            text="Po přesunu smazat prázdné zdrojové složky",
+            variable=self.var_remove_empty,
+        )
+        self.chk_remove_empty.pack(anchor="w", padx=(20, 0), pady=(2, 6))
+
+        ttk.Separator(card_op, orient="horizontal").pack(fill="x", pady=5)
+
+        ttk.Checkbutton(
+            card_op,
+            text="Ostatní soubory (PDF, DOC…) odložit bokem\n(zachová původní nadřazené složky)",
+            variable=self.var_move_other,
+            command=self._on_options_changed,
+        ).pack(anchor="w", pady=(2, 2))
+
+        other_row = ttk.Frame(card_op, style="Card.TFrame")
+        other_row.pack(fill="x", padx=(20, 0), pady=(2, 4))
+        ttk.Label(other_row, text="Název složky:", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        self.entry_other_folder = ttk.Entry(other_row, textvariable=self.var_other_folder, width=18)
+        self.entry_other_folder.pack(side="left")
+        self.var_other_folder.trace_add("write", lambda *_: self._update_live_preview())
+
+        ttk.Label(
+            card_op,
+            text="Tip: Nejprve použij „Náhled nanečisto“. Funguje i „Vrátit poslední akci“.",
+            style="Muted.TLabel",
+            justify="left",
+        ).pack(anchor="w", pady=(4, 0))
+
+    def _build_preview_tab(self) -> None:
+        parent = self.tab_preview
+
+        # Souhrn + filtry
+        top_bar = tk.Frame(parent, bg="#FFFFFF", highlightbackground="#D8DFE8", highlightthickness=1)
+        top_bar.pack(fill="x", padx=6, pady=(8, 6))
+
+        self.lbl_summary = tk.Label(
+            top_bar,
+            text="Zatím nebyl spuštěn náhled ani třídění. Klikni dole na „Náhled nanečisto“.",
+            bg="#FFFFFF",
+            fg="#1F2937",
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+        )
+        self.lbl_summary.pack(side="left", padx=12, pady=8, fill="x", expand=True)
+
+        filter_bar = ttk.Frame(parent)
+        filter_bar.pack(fill="x", padx=6, pady=(0, 6))
+
+        ttk.Label(filter_bar, text="Zobrazit:").pack(side="left", padx=(0, 8))
+        for val, text in (
+            ("all", "Vše"),
+            ("original", "Jen originály"),
+            ("duplicates", "Jen duplikáty"),
+            ("other", "Ostatní soubory"),
+            ("skip", "Přeskočené / na místě"),
+        ):
+            ttk.Radiobutton(
+                filter_bar,
+                text=text,
+                value=val,
+                variable=self.var_filter,
+                command=self._refresh_preview_table,
+            ).pack(side="left", padx=(0, 12))
+
+        ttk.Button(filter_bar, text="Promazat duplikáty →", command=self._open_cleaner_from_dest).pack(
+            side="right", padx=(6, 0)
+        )
+        ttk.Button(filter_bar, text="Otevřít cílovou složku", command=self._open_dest_folder).pack(
+            side="right", padx=(6, 0)
+        )
+        self.btn_export_csv = ttk.Button(
+            filter_bar, text="Exportovat seznam (CSV)", command=self._export_csv, state="disabled"
+        )
+        self.btn_export_csv.pack(side="right")
+
+        # Tabulka náhledu
+        table_frame = ttk.Frame(parent)
+        table_frame.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+
+        columns = ("typ", "zdroj", "cil", "datum", "poloha", "poznamka")
+        self.tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
+        self.tree.heading("typ", text="Typ")
+        self.tree.heading("zdroj", text="Zdrojový soubor")
+        self.tree.heading("cil", text="Cílová cesta")
+        self.tree.heading("datum", text="Datum (zdroj)")
+        self.tree.heading("poloha", text="Poloha")
+        self.tree.heading("poznamka", text="Poznámka")
+
+        self.tree.column("typ", width=110, anchor="center", stretch=False)
+        self.tree.column("zdroj", width=210, anchor="w")
+        self.tree.column("cil", width=290, anchor="w")
+        self.tree.column("datum", width=140, anchor="w", stretch=False)
+        self.tree.column("poloha", width=130, anchor="w")
+        self.tree.column("poznamka", width=160, anchor="w")
+
+        self.tree.tag_configure("original", background="#FFFFFF")
+        self.tree.tag_configure("dup_exact", background="#FEF3C7")
+        self.tree.tag_configure("dup_visual", background="#FFEDD5")
+        self.tree.tag_configure("other", background="#EFF6FF", foreground="#1E3A8A")
+        self.tree.tag_configure("skip", background="#F1F5F9", foreground="#64748B")
+
+        vsb = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
+        hsb = ttk.Scrollbar(table_frame, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        table_frame.rowconfigure(0, weight=1)
+        table_frame.columnconfigure(0, weight=1)
+
+    def _build_bottom_bar(self) -> None:
+        bar = tk.Frame(self, bg="#E8EDF3", highlightbackground="#CFD8E3", highlightthickness=1)
+        bar.pack(fill="x", side="bottom")
+
+        btn_row = tk.Frame(bar, bg="#E8EDF3")
+        btn_row.pack(fill="x", padx=14, pady=(10, 6))
+
+        self.btn_dry_run = ttk.Button(
+            btn_row,
+            text="Náhled nanečisto",
+            style="Action.TButton",
+            command=self._start_dry_run,
+        )
+        self.btn_dry_run.pack(side="left", padx=(0, 8))
+
+        self.btn_run = ttk.Button(
+            btn_row,
+            text="Spustit třídění",
+            style="Primary.TButton",
+            command=self._start_run,
+        )
+        self.btn_run.pack(side="left", padx=(0, 8))
+
+        self.btn_cancel = ttk.Button(
+            btn_row,
+            text="Zrušit",
+            style="Action.TButton",
+            command=self._cancel_work,
+            state="disabled",
+        )
+        self.btn_cancel.pack(side="left", padx=(0, 8))
+
+        self.btn_undo = ttk.Button(
+            btn_row,
+            text="Vrátit poslední akci",
+            style="Action.TButton",
+            command=self._run_undo,
+            state="disabled",
+        )
+        self.btn_undo.pack(side="right")
+
+        prog_row = tk.Frame(bar, bg="#E8EDF3")
+        prog_row.pack(fill="x", padx=14, pady=(0, 10))
+
+        self.progress = ttk.Progressbar(prog_row, mode="determinate")
+        self.progress.pack(fill="x", pady=(0, 4))
+
+        tk.Label(
+            prog_row,
+            textvariable=self.var_status,
+            bg="#E8EDF3",
+            fg="#334155",
+            font=("Segoe UI", 9),
+            anchor="w",
+        ).pack(fill="x")
+
+    # ------------------------------------------------------------------ Interakce
+    def _browse_source(self) -> None:
+        chosen = filedialog.askdirectory(title="Vyber zdrojovou složku s fotkami")
+        if chosen:
+            self.var_source.set(chosen)
+            self._save_settings()
+
+    def _browse_dest(self) -> None:
+        chosen = filedialog.askdirectory(title="Vyber cílovou složku pro roztříděné fotky")
+        if chosen:
+            self.var_dest.set(chosen)
+            self._refresh_undo_button()
+            self._save_settings()
+
+    def _on_options_changed(self) -> None:
+        mode = self.var_primary_mode.get()
+        uses_time = mode in ("time", "time_location", "location_time") or (
+            mode == "location" and self._no_gps_label_to_key.get(self.var_no_gps_label.get()) == "date_fallback"
+        )
+        uses_loc = mode in ("location", "time_location", "location_time")
+
+        self.combo_time.configure(state="readonly" if uses_time else "disabled")
+        self.combo_loc.configure(state="readonly" if uses_loc else "disabled")
+        self.combo_no_gps.configure(state="readonly" if uses_loc else "disabled")
+
+        self.spin_thresh.configure(
+            state="readonly" if self.var_dup_mode.get() == "exact_and_visual" else "disabled"
+        )
+        self.entry_dup_folder.configure(
+            state="normal" if self.var_dup_action.get() == "subfolder" else "disabled"
+        )
+        self.entry_other_folder.configure(
+            state="normal" if self.var_move_other.get() else "disabled"
+        )
+        self.chk_remove_empty.configure(
+            state="normal" if self.var_operation.get() == "move" else "disabled"
+        )
+
+        self._update_live_preview()
+        self._refresh_undo_button()
+
+    def _build_config(self, date_from=None, date_to=None) -> SortConfig:
+        src = Path(self.var_source.get().strip() or ".")
+        dst = Path(self.var_dest.get().strip() or ".")
+        return SortConfig(
+            source_dir=src,
+            dest_dir=dst,
+            recursive=self.var_recursive.get(),
+            include_videos=self.var_include_videos.get(),
+            operation=self.var_operation.get(),
+            primary_mode=self.var_primary_mode.get(),
+            time_format=self._time_label_to_key.get(self.var_time_format_label.get(), "Y/YM"),
+            location_format=self._loc_label_to_key.get(self.var_location_format_label.get(), "country/city"),
+            no_gps_behavior=self._no_gps_label_to_key.get(self.var_no_gps_label.get(), "folder"),
+            use_mtime_fallback=self.var_mtime_fallback.get(),
+            rename_mode=self._rename_label_to_key.get(self.var_rename_label.get(), "keep"),
+            album_mode=self._album_label_to_key.get(self.var_album_label.get(), "subfolder"),
+            min_file_size_kb=15 if self.var_skip_small.get() else 0,
+            pair_sidecars=self.var_pair_sidecars.get(),
+            date_from=date_from,
+            date_to=date_to,
+            duplicate_mode=self.var_dup_mode.get(),
+            visual_threshold=int(self.var_visual_threshold.get()),
+            duplicate_action=self.var_dup_action.get(),
+            duplicates_folder_name=self.var_dup_folder.get().strip() or "duplikáty",
+            move_other_files=self.var_move_other.get(),
+            other_folder_name=self.var_other_folder.get().strip() or "Ostatní_soubory",
+            scan_existing_dest=self.var_scan_existing.get(),
+            remove_empty_source_dirs=self.var_remove_empty.get(),
+        )
+
+    def _update_live_preview(self) -> None:
+        cfg = self._build_config()
+        orig, dup = preview_example_paths(cfg)
+        other = preview_other_example(cfg)
+        self.var_example_orig.set(f"Cíl\\{orig}")
+        self.var_example_dup.set(f"Cíl\\{dup}" if not dup.startswith("(") else dup)
+        self.var_example_other.set(f"Cíl\\{other}" if not other.startswith("(") else other)
+
+    def _validate_folders(self) -> Optional[SortConfig]:
+        src_str = self.var_source.get().strip()
+        dst_str = self.var_dest.get().strip()
+        if not src_str or not Path(src_str).is_dir():
+            messagebox.showwarning("Chybí zdrojová složka", "Vyber prosím existující zdrojovou složku s fotkami.")
+            return None
+        if not dst_str:
+            messagebox.showwarning("Chybí cílová složka", "Vyber prosím cílovou složku, kam se fotky uloží.")
+            return None
+        try:
+            d_from = parse_user_date(self.var_date_from.get(), is_end=False)
+            d_to = parse_user_date(self.var_date_to.get(), is_end=True)
+        except ValueError as exc:
+            messagebox.showwarning("Neplatné období", str(exc))
+            return None
+        if d_from and d_to and d_from > d_to:
+            messagebox.showwarning("Neplatné období", "Datum „Od“ nemůže být pozdější než datum „Do“.")
+            return None
+        self._save_settings()
+        return self._build_config(date_from=d_from, date_to=d_to)
+
+    def _set_busy(self, busy: bool) -> None:
+        state_idle = "disabled" if busy else "normal"
+        self.btn_dry_run.configure(state=state_idle)
+        self.btn_run.configure(state=state_idle)
+        self.btn_cancel.configure(state="normal" if busy else "disabled")
+        if busy:
+            self.btn_undo.configure(state="disabled")
+        else:
+            self._refresh_undo_button()
+
+    def _refresh_undo_button(self) -> None:
+        dst_str = self.var_dest.get().strip()
+        journal = Path(dst_str) / UNDO_FILENAME if dst_str else None
+        if journal and journal.exists():
+            self._last_undo_journal = journal
+            if not (self._worker_thread and self._worker_thread.is_alive()):
+                self.btn_undo.configure(state="normal")
+        else:
+            self._last_undo_journal = None
+            self.btn_undo.configure(state="disabled")
+
+    def _update_progress_safe(self, current: int, total: int, message: str) -> None:
+        def _apply() -> None:
+            pct = int((current / max(total, 1)) * 100)
+            self.progress["value"] = max(0, min(100, pct))
+            self.var_status.set(message)
+
+        self.after(0, _apply)
+
+    def _cancel_work(self) -> None:
+        self._cancel_event.set()
+        self.var_status.set("Ruším operaci, čekej prosím...")
+
+    # ------------------------------------------------------------------ Dry-run
+    def _start_dry_run(self) -> None:
+        cfg = self._validate_folders()
+        if not cfg:
+            return
+        self._cancel_event.clear()
+        self._set_busy(True)
+        self.progress["value"] = 0
+        self.notebook.select(self.tab_preview)
+
+        def _worker() -> None:
+            try:
+                plan = build_sort_plan(
+                    cfg,
+                    progress_cb=self._update_progress_safe,
+                    cancel_check=self._cancel_event.is_set,
+                )
+                self.after(0, lambda: self._on_dry_run_finished(plan))
+            except Exception as exc:
+                self.after(0, lambda: self._on_worker_error(str(exc)))
+
+        self._worker_thread = threading.Thread(target=_worker, daemon=True)
+        self._worker_thread.start()
+
+    def _on_dry_run_finished(self, plan: SortPlan) -> None:
+        self._set_busy(False)
+        self._current_plan = plan
+        self.progress["value"] = 100 if not plan.cancelled else 0
+        self._refresh_preview_table()
+        self.btn_export_csv.configure(state="normal" if plan.actions else "disabled")
+
+        if plan.cancelled:
+            self.var_status.set("Náhled byl zrušen uživatelem.")
+            return
+
+        total_dups = plan.exact_dups_count + plan.visual_dups_count
+        self.var_status.set(
+            f"Náhled hotov (nic se zatím nepřesunulo): {plan.originals_count} originálů, "
+            f"{total_dups} duplikátů, {plan.skipped_count} přeskočeno."
+        )
+
+    # ------------------------------------------------------------------ Ostrý běh
+    def _start_run(self) -> None:
+        cfg = self._validate_folders()
+        if not cfg:
+            return
+
+        if cfg.operation == "move":
+            confirm = messagebox.askyesno(
+                "Potvrdit přesun souborů",
+                "Zvolil(a) jsi režim PŘESUNOUT.\n"
+                "Soubory budou přemístěny ze zdrojové složky do cílové struktury\n"
+                "(duplikáty půjdou do podsložky „" + cfg.duplicates_folder_name + "“ u originálu).\n\n"
+                "Chceš pokračovat?",
+            )
+            if not confirm:
+                return
+
+        self._cancel_event.clear()
+        self._set_busy(True)
+        self.progress["value"] = 0
+        self.notebook.select(self.tab_preview)
+
+        def _worker() -> None:
+            try:
+                plan = build_sort_plan(
+                    cfg,
+                    progress_cb=self._update_progress_safe,
+                    cancel_check=self._cancel_event.is_set,
+                )
+                if plan.cancelled:
+                    self.after(0, lambda: self._on_run_finished(plan, ExecutionResult(cancelled=True)))
+                    return
+                has_space, req_b, free_b = check_disk_space(plan)
+                if not has_space:
+                    err_msg = (
+                        f"Na cílovém disku není dostatek volného místa!\n"
+                        f"• Potřeba: {format_file_size(req_b)}\n"
+                        f"• Volné místo: {format_file_size(free_b)}\n\n"
+                        f"Uvolni prosím místo na disku nebo zvol jinou cílovou složku."
+                    )
+                    self.after(0, lambda: self._on_worker_error(err_msg))
+                    return
+                res = execute_sort_plan(
+                    plan,
+                    progress_cb=self._update_progress_safe,
+                    cancel_check=self._cancel_event.is_set,
+                )
+                self.after(0, lambda: self._on_run_finished(plan, res))
+            except Exception as exc:
+                self.after(0, lambda: self._on_worker_error(str(exc)))
+
+        self._worker_thread = threading.Thread(target=_worker, daemon=True)
+        self._worker_thread.start()
+
+    def _on_run_finished(self, plan: SortPlan, res: ExecutionResult) -> None:
+        self._set_busy(False)
+        self._current_plan = plan
+        self._refresh_preview_table()
+        self.btn_export_csv.configure(state="normal" if plan.actions else "disabled")
+        self._refresh_undo_button()
+
+        if res.cancelled:
+            self.var_status.set(f"Přerušeno. Zpracováno {res.processed} souborů.")
+            return
+
+        self.progress["value"] = 100
+        verb = "přesunuto" if plan.config.operation == "move" else "zkopírováno"
+        msg = (
+            f"Hotovo! Celkem {verb}: {res.processed} souborů\n"
+            f"• Originály: {res.originals_done}\n"
+            f"• Duplikáty (ve složce {plan.config.duplicates_folder_name}): {res.duplicates_done}\n"
+            f"• Přeskočeno / již na místě: {res.skipped}"
+        )
+        if res.others_done:
+            msg += f"\n• Ostatní soubory (ve složce {plan.config.other_folder_name}): {res.others_done}"
+        if res.sidecars_done:
+            msg += f"\n• Párové sidecar soubory (.xmp/.aae): {res.sidecars_done}"
+        if res.errors:
+            msg += f"\n• Chyby: {len(res.errors)} (první: {res.errors[0]})"
+
+        self.var_status.set(
+            f"Hotovo! Originály: {res.originals_done}, duplikáty: {res.duplicates_done}, chyby: {len(res.errors)}."
+        )
+        messagebox.showinfo("Třídění dokončeno", msg)
+
+    def _on_worker_error(self, err: str) -> None:
+        self._set_busy(False)
+        self.var_status.set(f"Chyba: {err}")
+        messagebox.showerror("Chyba při zpracování", err)
+
+    # ------------------------------------------------------------------ Undo
+    def _run_undo(self) -> None:
+        if not self._last_undo_journal or not self._last_undo_journal.exists():
+            messagebox.showinfo("Nelze vrátit", "Nebyl nalezen záznam poslední akce v cílové složce.")
+            return
+        ok = messagebox.askyesno(
+            "Vrátit poslední akci",
+            "Opravdu chceš vrátit poslední třídění?\n"
+            "• Pokud se přesouvalo, soubory se vrátí zpět do původních složek.\n"
+            "• Pokud se kopírovalo, nově vytvořené kopie v cíli se smažou (původní soubory zůstanou).",
+        )
+        if not ok:
+            return
+
+        reverted, errors = undo_last_run(self._last_undo_journal)
+        self._refresh_undo_button()
+        text = f"Vráceno souborů: {reverted}."
+        if errors:
+            text += f"\nChyby ({len(errors)}): {errors[0]}"
+        self.var_status.set(f"Akce vrácena ({reverted} souborů).")
+        messagebox.showinfo("Vrácení dokončeno", text)
+
+    # ------------------------------------------------------------------ Tabulka náhledu
+    def _refresh_preview_table(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+        plan = self._current_plan
+        if not plan:
+            return
+
+        total_dups = plan.exact_dups_count + plan.visual_dups_count
+        other_part = f"   |   Ostatní: {plan.others_count}" if plan.others_count else ""
+        sc_part = f"   |   Sidecary: {plan.sidecars_count}" if plan.sidecars_count else ""
+        self.lbl_summary.configure(
+            text=(
+                f"Nalezeno: {plan.total_scanned} ({format_file_size(plan.total_bytes)})   |   "
+                f"Originály: {plan.originals_count}   |   "
+                f"Duplikáty: {total_dups} ({format_file_size(plan.duplicates_bytes)}){other_part}   |   "
+                f"Přeskočeno: {plan.skipped_count}   |   "
+                f"Bez GPS: {plan.no_gps_count}{sc_part}"
+            )
+        )
+
+        flt = self.var_filter.get()
+        dest_root = plan.config.dest_dir
+        src_root = plan.config.source_dir
+
+        shown = 0
+        max_rows = 3000  # Aby tabulka zůstala blesková i u 50 000 fotek
+        for a in plan.actions:
+            if flt == "original" and a.kind != "original":
+                continue
+            if flt == "duplicates" and a.kind not in ("duplicate_exact", "duplicate_visual"):
+                continue
+            if flt == "other" and a.kind != "other":
+                continue
+            if flt == "skip" and a.kind not in ("skip", "in_place"):
+                continue
+
+            if shown >= max_rows:
+                self.tree.insert(
+                    "",
+                    "end",
+                    values=("…", f"Zobrazeno prvních {max_rows} položek (pro celý seznam použij Export CSV)", "", "", "", ""),
+                    tags=("skip",),
+                )
+                break
+
+            typ_label, tag = self._format_kind(a)
+            try:
+                src_rel = str(a.source.relative_to(src_root))
+            except ValueError:
+                src_rel = str(a.source)
+
+            if a.destination:
+                try:
+                    dst_rel = str(a.destination.relative_to(dest_root))
+                except ValueError:
+                    dst_rel = str(a.destination)
+            else:
+                dst_rel = "—"
+
+            dt_str = a.capture_dt.strftime("%Y-%m-%d %H:%M") if a.capture_dt else "—"
+            dt_col = "—" if a.kind == "other" else f"{dt_str} ({a.date_source})"
+
+            self.tree.insert(
+                "",
+                "end",
+                values=(typ_label, src_rel, dst_rel, dt_col, a.location_label or "—", a.reason),
+                tags=(tag,),
+            )
+            shown += 1
+
+    @staticmethod
+    def _format_kind(a: PlannedAction) -> tuple:
+        if a.kind == "original":
+            return "Originál", "original"
+        if a.kind == "duplicate_exact":
+            return "Duplikát", "dup_exact"
+        if a.kind == "duplicate_visual":
+            return "Vizuální dup.", "dup_visual"
+        if a.kind == "other":
+            return "Ostatní", "other"
+        if a.kind == "in_place":
+            return "Na místě", "skip"
+        return "Přeskočeno", "skip"
+
+    def _export_csv(self) -> None:
+        if not self._current_plan:
+            return
+        path = filedialog.asksaveasfilename(
+            title="Uložit seznam do CSV",
+            defaultextension=".csv",
+            initialfile="fototridic_prehled.csv",
+            filetypes=[("CSV soubory (Excel)", "*.csv")],
+        )
+        if not path:
+            return
+        try:
+            export_plan_to_csv(self._current_plan, Path(path))
+            messagebox.showinfo("Export hotov", f"Seznam uložen do:\n{path}")
+        except Exception as exc:
+            messagebox.showerror("Chyba exportu", str(exc))
+
+    def _open_dest_folder(self) -> None:
+        dst = self.var_dest.get().strip()
+        if dst and Path(dst).exists():
+            os.startfile(dst)
+        else:
+            messagebox.showinfo("Složka neexistuje", "Cílová složka zatím neexistuje nebo není vybraná.")
+
+    def _open_cleaner_from_dest(self) -> None:
+        dst = self.var_dest.get().strip()
+        self.notebook.select(self.tab_cleaner)
+        if dst and Path(dst).is_dir():
+            self.tab_cleaner.prefill_and_scan(dst, scan_mode="subfolders")
+        else:
+            self.tab_cleaner.sync_default_folder_if_empty()
+
+    def _on_tab_changed(self, _event=None) -> None:
+        try:
+            current = self.notebook.nametowidget(self.notebook.select())
+            if current is self.tab_cleaner:
+                self.tab_cleaner.sync_default_folder_if_empty()
+        except Exception:
+            pass
+
+    def _on_global_key(self, event) -> None:
+        try:
+            current = self.notebook.nametowidget(self.notebook.select())
+            if current is not self.tab_cleaner:
+                return
+            focused = self.focus_get()
+            if isinstance(focused, (tk.Entry, ttk.Entry, ttk.Combobox, ttk.Spinbox)):
+                return
+            self.tab_cleaner.handle_keypress(event.keysym)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ Ukládání nastavení
+    def _save_settings(self) -> None:
+        data = {
+            "source": self.var_source.get(),
+            "dest": self.var_dest.get(),
+            "recursive": self.var_recursive.get(),
+            "include_videos": self.var_include_videos.get(),
+            "scan_existing": self.var_scan_existing.get(),
+            "primary_mode": self.var_primary_mode.get(),
+            "time_format": self._time_label_to_key.get(self.var_time_format_label.get(), "Y/YM"),
+            "location_format": self._loc_label_to_key.get(self.var_location_format_label.get(), "country/city"),
+            "no_gps": self._no_gps_label_to_key.get(self.var_no_gps_label.get(), "folder"),
+            "rename_mode": self._rename_label_to_key.get(self.var_rename_label.get(), "keep"),
+            "album_mode": self._album_label_to_key.get(self.var_album_label.get(), "subfolder"),
+            "mtime_fallback": self.var_mtime_fallback.get(),
+            "skip_small": self.var_skip_small.get(),
+            "pair_sidecars": self.var_pair_sidecars.get(),
+            "date_from": self.var_date_from.get().strip(),
+            "date_to": self.var_date_to.get().strip(),
+            "dup_mode": self.var_dup_mode.get(),
+            "visual_threshold": int(self.var_visual_threshold.get()),
+            "dup_action": self.var_dup_action.get(),
+            "dup_folder": self.var_dup_folder.get(),
+            "move_other": self.var_move_other.get(),
+            "other_folder": self.var_other_folder.get(),
+            "operation": self.var_operation.get(),
+            "remove_empty": self.var_remove_empty.get(),
+        }
+        try:
+            SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _load_settings(self) -> None:
+        if not SETTINGS_FILE.exists():
+            return
+        try:
+            data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        self.var_source.set(data.get("source", ""))
+        self.var_dest.set(data.get("dest", ""))
+        self.var_recursive.set(bool(data.get("recursive", True)))
+        self.var_include_videos.set(bool(data.get("include_videos", True)))
+        self.var_scan_existing.set(bool(data.get("scan_existing", True)))
+        self.var_primary_mode.set(data.get("primary_mode", "time"))
+
+        tf = data.get("time_format", "Y/YM")
+        if tf in TIME_FORMAT_LABELS:
+            self.var_time_format_label.set(TIME_FORMAT_LABELS[tf])
+        lf = data.get("location_format", "country/city")
+        if lf in LOCATION_FORMAT_LABELS:
+            self.var_location_format_label.set(LOCATION_FORMAT_LABELS[lf])
+        ng = data.get("no_gps", "folder")
+        if ng in self._no_gps_key_to_label:
+            self.var_no_gps_label.set(self._no_gps_key_to_label[ng])
+        rm = data.get("rename_mode", "keep")
+        if rm in RENAME_MODE_LABELS:
+            self.var_rename_label.set(RENAME_MODE_LABELS[rm])
+        am = data.get("album_mode", "subfolder")
+        if am in ALBUM_MODE_LABELS:
+            self.var_album_label.set(ALBUM_MODE_LABELS[am])
+
+        self.var_mtime_fallback.set(bool(data.get("mtime_fallback", True)))
+        self.var_skip_small.set(bool(data.get("skip_small", False)))
+        self.var_pair_sidecars.set(bool(data.get("pair_sidecars", True)))
+        self.var_date_from.set(data.get("date_from", ""))
+        self.var_date_to.set(data.get("date_to", ""))
+        self.var_dup_mode.set(data.get("dup_mode", "exact"))
+        self.var_visual_threshold.set(int(data.get("visual_threshold", 4)))
+        self.var_dup_action.set(data.get("dup_action", "subfolder"))
+        self.var_dup_folder.set(data.get("dup_folder", "duplikáty"))
+        self.var_move_other.set(bool(data.get("move_other", True)))
+        self.var_other_folder.set(data.get("other_folder", "Ostatní_soubory"))
+        self.var_operation.set(data.get("operation", "copy"))
+        self.var_remove_empty.set(bool(data.get("remove_empty", False)))
+
+
+def run_app() -> None:
+    app = FotoTridicApp()
+    app.mainloop()

@@ -1,0 +1,1042 @@
+"""Jádro třídění fotek, náhledu nanečisto (dry-run), spouštění a návratu (Undo) — 100% offline."""
+
+from __future__ import annotations
+
+import calendar
+import csv
+import json
+import os
+import re
+import shutil
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Set, Tuple
+
+from .albums import extract_specific_album_name
+from .countries_cz import MONTHS_CZ
+from .duplicates import DuplicateIndex
+from .geocoder import OfflineGeocoder, OfflineLocation, sanitize_folder_name
+from .metadata import VIDEO_EXTENSIONS, MediaMetadata, extract_metadata, find_sidecars_for_media, is_supported_media
+
+ProgressCallback = Callable[[int, int, str], None]
+CancelCheck = Callable[[], bool]
+
+UNDO_FILENAME = ".fototridic_posledni_akce.json"
+
+TIME_FORMAT_LABELS: Dict[str, str] = {
+    "Y/YM": "Rok / Rok-Měsíc  (2024 / 2024-05)",
+    "Y/M_name": "Rok / Měsíc název  (2024 / 05 - Květen)",
+    "YM": "Rok-Měsíc  (2024-05)",
+    "Y": "Jen rok  (2024)",
+    "Y/YM/YMD": "Rok / Měsíc / Den  (2024 / 2024-05 / 2024-05-14)",
+    "Y/M/D": "Rok / Měsíc / Den krátce  (2024 / 05 / 14)",
+    "Y/M_name/D": "Rok / Měsíc název / Den  (2024 / 05 - Květen / 14)",
+    "YMD": "Rok-Měsíc-Den  (2024-05-14)",
+}
+
+LOCATION_FORMAT_LABELS: Dict[str, str] = {
+    "country/city": "Země / Město  (Česko / Praha)",
+    "country - city": "Země - Město  (Česko - Praha)",
+    "country/state/city": "Země / Oblast / Město",
+    "city": "Jen město  (Praha)",
+    "country": "Jen země  (Česko)",
+}
+
+PRIMARY_MODE_LABELS: Dict[str, str] = {
+    "time": "Podle času",
+    "location": "Podle polohy (GPS offline)",
+    "time_location": "Čas → Poloha",
+    "location_time": "Poloha → Čas",
+}
+
+RENAME_MODE_LABELS: Dict[str, str] = {
+    "keep": "Zachovat původní název  (IMG_1234.jpg)",
+    "date_prefix": "Datum před název  (2024-05-14_15-30-00_IMG_1234.jpg)",
+    "date_only": "Čistě datum a čas  (2024-05-14_15-30-00.jpg)",
+}
+
+ALBUM_MODE_LABELS: Dict[str, str] = {
+    "subfolder": "Podsložka události uvnitř měsíce/polohy  (…\\2024-05\\Svatba\\foto.jpg)",
+    "filename_tag": "Štítek před názvem fotky  (…\\2024-05\\Svatba_foto.jpg)",
+    "ignore": "Ignorovat původní názvy složek  (…\\2024-05\\foto.jpg)",
+}
+
+_DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_")
+
+
+@dataclass
+class SortConfig:
+    source_dir: Path
+    dest_dir: Path
+    recursive: bool = True
+    include_videos: bool = True
+    operation: str = "copy"               # "copy" | "move"
+    primary_mode: str = "time"            # "time" | "location" | "time_location" | "location_time"
+    time_format: str = "Y/YM"
+    location_format: str = "country/city"
+    no_gps_behavior: str = "folder"       # "folder" (Bez_polohy) | "date_fallback"
+    use_mtime_fallback: bool = True       # Pokud chybí EXIF i datum v názvu, použít datum souboru
+    rename_mode: str = "keep"             # "keep" | "date_prefix" | "date_only"
+    album_mode: str = "ignore"            # "ignore" | "subfolder" | "filename_tag"
+    min_file_size_kb: int = 0             # 0 = vypnuto, jinak přeskočí miniatury/ikony pod danou velikost
+    pair_sidecars: bool = True            # Přesouvat/kopírovat i párové .xmp a .aae soubory
+    date_from: Optional[date] = None      # Volitelný filtr období OD (včetně)
+    date_to: Optional[date] = None        # Volitelný filtr období DO (včetně)
+    duplicate_mode: str = "exact"         # "exact" (SHA-256) | "exact_and_visual" (SHA-256 + dHash)
+    visual_threshold: int = 4             # Hammingova vzdálenost 0..8 (čím nižší, tím přísnější)
+    duplicate_action: str = "subfolder"   # "subfolder" (<originál>/duplikáty) | "skip"
+    duplicates_folder_name: str = "duplikáty"
+    move_other_files: bool = False        # Ostatní soubory (PDF, DOC…) dát bokem se zachováním původních složek
+    other_folder_name: str = "Ostatní_soubory"
+    scan_existing_dest: bool = True       # Zahrnout již existující fotky v cíli do kontroly duplikátů
+    remove_empty_source_dirs: bool = False  # Po přesunu smazat prázdné zdrojové podsložky
+
+
+@dataclass
+class PlannedAction:
+    source: Path
+    destination: Optional[Path]
+    kind: str                             # "original" | "duplicate_exact" | "duplicate_visual" | "other" | "skip" | "in_place"
+    file_size: int
+    date_source: str
+    capture_dt: Optional[datetime]
+    location_label: str
+    original_ref: Optional[Path] = None
+    reason: str = ""
+    sidecars: List[Tuple[Path, Path]] = field(default_factory=list)
+
+
+@dataclass
+class SortPlan:
+    config: SortConfig
+    actions: List[PlannedAction] = field(default_factory=list)
+    total_scanned: int = 0
+    existing_dest_indexed: int = 0
+    cancelled: bool = False
+
+    @property
+    def originals_count(self) -> int:
+        return sum(1 for a in self.actions if a.kind == "original")
+
+    @property
+    def exact_dups_count(self) -> int:
+        return sum(1 for a in self.actions if a.kind == "duplicate_exact")
+
+    @property
+    def visual_dups_count(self) -> int:
+        return sum(1 for a in self.actions if a.kind == "duplicate_visual")
+
+    @property
+    def others_count(self) -> int:
+        return sum(1 for a in self.actions if a.kind == "other")
+
+    @property
+    def others_bytes(self) -> int:
+        return sum(a.file_size for a in self.actions if a.kind == "other")
+
+    @property
+    def skipped_count(self) -> int:
+        return sum(1 for a in self.actions if a.kind in ("skip", "in_place"))
+
+    @property
+    def no_gps_count(self) -> int:
+        return sum(1 for a in self.actions if a.kind != "other" and not a.location_label)
+
+    @property
+    def no_exif_date_count(self) -> int:
+        return sum(1 for a in self.actions if a.kind != "other" and a.date_source not in ("EXIF", "Video"))
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(a.file_size for a in self.actions)
+
+    @property
+    def duplicates_bytes(self) -> int:
+        return sum(a.file_size for a in self.actions if a.kind in ("duplicate_exact", "duplicate_visual"))
+
+    @property
+    def sidecars_count(self) -> int:
+        return sum(len(a.sidecars) for a in self.actions)
+
+    @property
+    def required_copy_bytes(self) -> int:
+        total = 0
+        for a in self.actions:
+            if a.kind in ("original", "duplicate_exact", "duplicate_visual", "other") and a.destination is not None:
+                total += a.file_size
+                for sc_src, _ in a.sidecars:
+                    try:
+                        total += sc_src.stat().st_size
+                    except OSError:
+                        pass
+        return total
+
+
+def parse_user_date(text: str, is_end: bool = False) -> Optional[date]:
+    """Parsuje české i ISO datum z pole filtru období.
+
+    Podporuje:
+    - celý rok: '2024' -> 2024-01-01 (od) nebo 2024-12-31 (do)
+    - rok a měsíc: '2024-05', '5.2024', '05.2024' -> 1. nebo poslední den měsíce
+    - celé datum: '2024-05-14', '14.5.2024', '14.05.2024'
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+
+    # Jen rok: YYYY
+    m_year = re.fullmatch(r"(\d{4})", raw)
+    if m_year:
+        y = int(m_year.group(1))
+        return date(y, 12, 31) if is_end else date(y, 1, 1)
+
+    # ISO YYYY-MM
+    m_ym = re.fullmatch(r"(\d{4})[-/.](\d{1,2})", raw)
+    if m_ym:
+        y, mo = int(m_ym.group(1)), int(m_ym.group(2))
+        last_day = calendar.monthrange(y, mo)[1]
+        return date(y, mo, last_day) if is_end else date(y, mo, 1)
+
+    # České MM.YYYY
+    m_my = re.fullmatch(r"(\d{1,2})[.](\d{4})", raw)
+    if m_my:
+        mo, y = int(m_my.group(1)), int(m_my.group(2))
+        last_day = calendar.monthrange(y, mo)[1]
+        return date(y, mo, last_day) if is_end else date(y, mo, 1)
+
+    # ISO YYYY-MM-DD
+    m_iso = re.fullmatch(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", raw)
+    if m_iso:
+        return date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+
+    # České DD.MM.YYYY
+    m_cz = re.fullmatch(r"(\d{1,2})[.]\s*(\d{1,2})[.]\s*(\d{4})", raw)
+    if m_cz:
+        return date(int(m_cz.group(3)), int(m_cz.group(2)), int(m_cz.group(1)))
+
+    raise ValueError(
+        f"Neplatný formát data „{raw}“. Použij např. 2024, 05.2024, 14.5.2024 nebo 2024-05-14."
+    )
+
+
+def check_disk_space(plan: SortPlan) -> Tuple[bool, int, int]:
+    """Ověří volné místo na cílovém disku. Vrací (je_dostatek, potřebné_B, volné_B)."""
+    required = plan.required_copy_bytes
+    if required == 0:
+        return True, 0, 0
+    # Při přesunu na stejném disku nevzniká nárok na další místo
+    if plan.config.operation == "move":
+        try:
+            src_drive = plan.config.source_dir.resolve().drive.lower()
+            dst_drive = plan.config.dest_dir.resolve().drive.lower()
+            if src_drive and src_drive == dst_drive:
+                return True, 0, shutil.disk_usage(plan.config.source_dir).free
+        except OSError:
+            pass
+
+    probe = plan.config.dest_dir
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        free_bytes = shutil.disk_usage(probe).free
+    except OSError:
+        return True, required, 0
+    # Necháme rezervu 50 MB
+    return free_bytes >= required + 50 * 1024 * 1024, required, free_bytes
+
+
+def format_target_filename(
+    original_name: str,
+    dt: Optional[datetime],
+    rename_mode: str,
+    album_tag: Optional[str] = None,
+) -> str:
+    """Volitelně přejmenuje soubor podle data pořízení a/nebo přidá štítek specifické složky."""
+    clean_tag = sanitize_folder_name(album_tag, "") if album_tag else ""
+    base_name = original_name
+
+    if clean_tag and clean_tag.lower() not in original_name.lower():
+        if rename_mode == "date_only" and dt is not None:
+            stamp = dt.strftime("%Y-%m-%d_%H-%M-%S")
+            suffix = Path(original_name).suffix
+            return f"{stamp}_{clean_tag}{suffix}"
+        base_name = f"{clean_tag}_{original_name}"
+
+    if rename_mode == "keep" or dt is None:
+        return base_name
+    stamp = dt.strftime("%Y-%m-%d_%H-%M-%S")
+    suffix = Path(base_name).suffix
+    if rename_mode == "date_only":
+        return f"{stamp}{suffix}"
+    if rename_mode == "date_prefix":
+        if _DATE_PREFIX_RE.match(original_name):
+            return base_name
+        return f"{stamp}_{base_name}"
+    return base_name
+
+
+@dataclass
+class ExecutionResult:
+    processed: int = 0
+    originals_done: int = 0
+    duplicates_done: int = 0
+    others_done: int = 0
+    sidecars_done: int = 0
+    skipped: int = 0
+    errors: List[str] = field(default_factory=list)
+    cancelled: bool = False
+    undo_journal_path: Optional[Path] = None
+
+
+def format_time_parts(dt: Optional[datetime], time_format: str) -> Tuple[str, ...]:
+    if dt is None:
+        return ("Bez_data",)
+    y = f"{dt.year:04d}"
+    m = f"{dt.month:02d}"
+    d = f"{dt.day:02d}"
+    m_name = f"{m} - {MONTHS_CZ.get(dt.month, m)}"
+
+    if time_format == "Y":
+        return (y,)
+    if time_format == "Y/YM":
+        return (y, f"{y}-{m}")
+    if time_format == "Y/M_name":
+        return (y, m_name)
+    if time_format == "YM":
+        return (f"{y}-{m}",)
+    if time_format == "Y/YM/YMD":
+        return (y, f"{y}-{m}", f"{y}-{m}-{d}")
+    if time_format == "Y/M/D":
+        return (y, m, d)
+    if time_format == "Y/M_name/D":
+        return (y, m_name, d)
+    if time_format == "YMD":
+        return (f"{y}-{m}-{d}",)
+    return (y, f"{y}-{m}")
+
+
+def compute_relative_folder_parts(
+    dt: Optional[datetime],
+    location: Optional[OfflineLocation],
+    config: SortConfig,
+    album_name: Optional[str] = None,
+) -> Tuple[str, ...]:
+    time_parts = format_time_parts(dt, config.time_format)
+    loc_parts = location.format_parts(config.location_format) if location else None
+
+    if config.primary_mode == "time":
+        base = time_parts
+    elif config.primary_mode == "location":
+        if loc_parts:
+            base = loc_parts
+        elif config.no_gps_behavior == "date_fallback":
+            base = ("Bez_polohy",) + time_parts
+        else:
+            base = ("Bez_polohy",)
+    elif config.primary_mode == "time_location":
+        if loc_parts:
+            base = time_parts + loc_parts
+        elif config.no_gps_behavior == "date_fallback":
+            base = time_parts
+        else:
+            base = time_parts + ("Bez_polohy",)
+    elif config.primary_mode == "location_time":
+        if loc_parts:
+            base = loc_parts + time_parts
+        elif config.no_gps_behavior == "date_fallback":
+            base = time_parts
+        else:
+            base = ("Bez_polohy",) + time_parts
+    else:
+        base = time_parts
+
+    # Pokud uživatel chce zachovat specifický název původní složky jako podsložku (a neduplikuje polohu)
+    if config.album_mode == "subfolder" and album_name:
+        existing_lower = {p.lower() for p in base}
+        if album_name.lower() not in existing_lower:
+            base = base + (album_name,)
+
+    return base
+
+
+def preview_example_paths(config: SortConfig) -> Tuple[str, str]:
+    """Vrátí ukázkovou cestu originálu a duplikátu pro živý náhled v GUI."""
+    sample_dt = datetime(2024, 5, 14, 15, 30, 0)
+    sample_loc = OfflineLocation(country="Česko", city="Praha", state="Hlavní město Praha", country_code="CZ")
+    sample_album = "Svatba" if config.album_mode != "ignore" else None
+    parts = compute_relative_folder_parts(sample_dt, sample_loc, config, album_name=sample_album)
+    dup_folder = sanitize_folder_name(config.duplicates_folder_name, "duplikáty")
+    base = Path(*parts)
+    tag_for_file = sample_album if config.album_mode == "filename_tag" else None
+    orig_name = format_target_filename("IMG_1234.jpg", sample_dt, config.rename_mode, album_tag=tag_for_file)
+    orig_example = str(base / orig_name)
+    if config.duplicate_action == "skip":
+        dup_example = "(duplikát bude přeskočen)"
+    else:
+        dup_example = str(base / dup_folder / "IMG_1234_kopie.jpg")
+    return orig_example, dup_example
+
+
+def preview_other_example(config: SortConfig) -> str:
+    """Vrátí ukázkovou cestu pro ostatní (ne-foto) soubory se zachováním nadřazené složky."""
+    if not config.move_other_files:
+        return "(zůstanou na původním místě)"
+    other_folder = sanitize_folder_name(config.other_folder_name, "Ostatní_soubory")
+    return str(Path(other_folder) / "Složka_s_PDF" / "dokument.pdf")
+
+
+_IGNORED_SYSTEM_FILES = {UNDO_FILENAME.lower(), "thumbs.db", "desktop.ini", ".ds_store"}
+
+
+def _collect_source_files(
+    root: Path,
+    recursive: bool,
+    include_videos: bool,
+    collect_others: bool = False,
+    exclude_dir: Optional[Path] = None,
+    skip_folder_names_lower: Optional[Set[str]] = None,
+) -> Tuple[List[Path], List[Path]]:
+    """Vrátí (media_soubory, ostatni_soubory) při jednom průchodu složkou."""
+    media_files: List[Path] = []
+    other_files: List[Path] = []
+    if not root.exists():
+        return media_files, other_files
+
+    exclude_resolved = exclude_dir.resolve() if exclude_dir else None
+    skip_dirs = skip_folder_names_lower or set()
+
+    if not recursive:
+        try:
+            for entry in root.iterdir():
+                if not entry.is_file():
+                    continue
+                if entry.name.lower() in _IGNORED_SYSTEM_FILES:
+                    continue
+                if is_supported_media(entry, include_videos):
+                    media_files.append(entry)
+                elif collect_others:
+                    other_files.append(entry)
+        except OSError:
+            pass
+        return media_files, other_files
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        current = Path(dirpath)
+        if exclude_resolved is not None and current.resolve() == exclude_resolved:
+            dirnames[:] = []
+            continue
+
+        kept_dirs = []
+        for d in dirnames:
+            d_path = current / d
+            if exclude_resolved is not None and d_path.resolve() == exclude_resolved:
+                continue
+            if d.lower() in skip_dirs:
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            if fname.lower() in _IGNORED_SYSTEM_FILES:
+                continue
+            fpath = current / fname
+            if is_supported_media(fpath, include_videos):
+                media_files.append(fpath)
+            elif collect_others:
+                other_files.append(fpath)
+
+    return media_files, other_files
+
+
+def _is_subpath(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _collect_media_files(
+    root: Path,
+    recursive: bool,
+    include_videos: bool,
+    exclude_dir: Optional[Path] = None,
+    skip_folder_name_lower: Optional[str] = None,
+) -> List[Path]:
+    files: List[Path] = []
+    if not root.exists():
+        return files
+
+    exclude_resolved = exclude_dir.resolve() if exclude_dir else None
+
+    if not recursive:
+        try:
+            for entry in root.iterdir():
+                if entry.is_file() and is_supported_media(entry, include_videos):
+                    files.append(entry)
+        except OSError:
+            pass
+        return files
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        current = Path(dirpath)
+        # Přeskočit cílovou složku, pokud leží uvnitř zdrojové (aby nevznikla smyčka)
+        if exclude_resolved is not None and current.resolve() == exclude_resolved:
+            dirnames[:] = []
+            continue
+
+        # Filtrování podsložek in-place
+        kept_dirs = []
+        for d in dirnames:
+            d_path = current / d
+            if exclude_resolved is not None and d_path.resolve() == exclude_resolved:
+                continue
+            if skip_folder_name_lower and d.lower() == skip_folder_name_lower:
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            fpath = current / fname
+            if is_supported_media(fpath, include_videos):
+                files.append(fpath)
+
+    return files
+
+
+def _reserve_unique_path(folder: Path, filename: str, reserved: Set[str]) -> Path:
+    """Najde bezpečný cílový název souboru bez přepsání existujících souborů."""
+    stem = Path(filename).stem
+    suffix = Path(filename).suffix
+    candidate = folder / filename
+    idx = 1
+    while str(candidate).lower() in reserved or candidate.exists():
+        candidate = folder / f"{stem}_{idx}{suffix}"
+        idx += 1
+    reserved.add(str(candidate).lower())
+    return candidate
+
+
+def _plan_sidecars(
+    media_src: Path,
+    media_dst: Path,
+    claimed_sidecars: Set[str],
+    reserved_paths: Set[str],
+    is_move: bool,
+) -> List[Tuple[Path, Path]]:
+    """Naplánuje párové .xmp/.aae sidecar soubory tak, aby odpovídaly i případně přejmenované fotce."""
+    planned: List[Tuple[Path, Path]] = []
+    for sc in find_sidecars_for_media(media_src):
+        sc_key = str(sc.resolve()).lower()
+        # Při přesunu lze každý sidecar přesunout jen jednou (např. sdílený RAW+JPG .xmp)
+        if is_move and sc_key in claimed_sidecars:
+            continue
+        # Zachováme styl pojmenování: IMG_1234.CR2.xmp vs IMG_1234.xmp
+        if sc.stem.lower() == media_src.name.lower():
+            dst_name = f"{media_dst.name}{sc.suffix}"
+        else:
+            dst_name = f"{media_dst.stem}{sc.suffix}"
+        dst_sc = _reserve_unique_path(media_dst.parent, dst_name, reserved_paths)
+        claimed_sidecars.add(sc_key)
+        planned.append((sc, dst_sc))
+    return planned
+
+
+def _quality_sort_key(meta: MediaMetadata) -> Tuple[int, int, int, int, int, str]:
+    """Seřadí soubory tak, aby nejkvalitnější originál (EXIF + GPS + rozlišení + velikost) byl první."""
+    has_real_date = 0 if meta.date_source in ("EXIF", "Video") else 1
+    has_gps = 0 if meta.gps is not None else 1
+    # Záporná čísla = větší hodnota má přednost
+    neg_pixels = -meta.pixel_count
+    neg_size = -meta.file_size
+    name_len = len(meta.path.name)
+    return (has_real_date, has_gps, neg_pixels, neg_size, name_len, str(meta.path).lower())
+
+
+def build_sort_plan(
+    config: SortConfig,
+    progress_cb: Optional[ProgressCallback] = None,
+    cancel_check: Optional[CancelCheck] = None,
+) -> SortPlan:
+    """Sestaví kompletní plán třídění (využívá se pro Náhled nanečisto i pro ostrý běh)."""
+    plan = SortPlan(config=config)
+    dup_folder_name = sanitize_folder_name(config.duplicates_folder_name, "duplikáty")
+    other_folder_name = sanitize_folder_name(config.other_folder_name, "Ostatní_soubory")
+    same_root = config.source_dir.resolve() == config.dest_dir.resolve()
+    exclude_dir = None if same_root else config.dest_dir
+
+    if progress_cb:
+        progress_cb(0, 1, "Vyhledávám fotky, videa a ostatní soubory...")
+
+    skip_names = {dup_folder_name.lower(), other_folder_name.lower()} if same_root else None
+    source_files, other_files = _collect_source_files(
+        config.source_dir,
+        recursive=config.recursive,
+        include_videos=config.include_videos,
+        collect_others=config.move_other_files,
+        exclude_dir=exclude_dir,
+        skip_folder_names_lower=skip_names,
+    )
+    plan.total_scanned = len(source_files)
+
+    dup_index = DuplicateIndex(
+        check_visual=(config.duplicate_mode == "exact_and_visual"),
+        visual_threshold=config.visual_threshold,
+    )
+    reserved_paths: Set[str] = set()
+
+    # 1) Volitelně naindexujeme existující originály v cílové složce
+    if config.scan_existing_dest and config.dest_dir.exists() and not same_root:
+        existing_files, _ = _collect_source_files(
+            config.dest_dir,
+            recursive=True,
+            include_videos=config.include_videos,
+            collect_others=False,
+            skip_folder_names_lower={dup_folder_name.lower(), other_folder_name.lower()},
+        )
+        total_ex = len(existing_files)
+        for i, ef in enumerate(existing_files, start=1):
+            if cancel_check and cancel_check():
+                plan.cancelled = True
+                return plan
+            if progress_cb and (i == 1 or i % 25 == 0 or i == total_ex):
+                progress_cb(i, max(total_ex, 1), f"Indexuji existující cílovou složku ({i}/{total_ex})...")
+            try:
+                sz = ef.stat().st_size
+            except OSError:
+                continue
+            reserved_paths.add(str(ef).lower())
+            is_vid = ef.suffix.lower() in VIDEO_EXTENSIONS
+            dup_index.register_original(
+                source_path=ef,
+                target_folder=ef.parent,
+                target_file=ef,
+                file_size=sz,
+                is_video=is_vid,
+            )
+            plan.existing_dest_indexed += 1
+
+    # 2) Extrakce metadat ze všech zdrojových souborů
+    metas: List[MediaMetadata] = []
+    total_src = len(source_files)
+    for i, path in enumerate(source_files, start=1):
+        if cancel_check and cancel_check():
+            plan.cancelled = True
+            return plan
+        if progress_cb and (i == 1 or i % 10 == 0 or i == total_src):
+            progress_cb(i, max(total_src, 1), f"Čtu EXIF a metadata ({i}/{total_src}): {path.name}")
+        metas.append(extract_metadata(path, use_mtime_fallback=config.use_mtime_fallback))
+
+    # Předpočítáme specifické názvy původních složek (pokud je funkce zapnutá)
+    album_by_path: Dict[Path, Optional[str]] = {}
+    if config.album_mode != "ignore":
+        for m in metas:
+            album_by_path[m.path] = extract_specific_album_name(m.path, config.source_dir)
+
+    # Seřadíme od nejkvalitnějších originálů (EXIF + GPS + rozlišení + velikost + je-li už v pojmenované složce)
+    metas.sort(
+        key=lambda m: (
+            0 if m.date_source in ("EXIF", "Video") else 1,
+            0 if m.gps is not None else 1,
+            -m.pixel_count,
+            -m.file_size,
+            0 if album_by_path.get(m.path) else 1,
+            len(m.path.name),
+            str(m.path).lower(),
+        )
+    )
+
+    # 3) Vyhodnocení duplikátů a výpočet cílových cest
+    need_geocoder = config.primary_mode in ("location", "time_location", "location_time")
+    geocoder = OfflineGeocoder() if need_geocoder else None
+
+    min_bytes = max(0, int(config.min_file_size_kb)) * 1024
+    claimed_sidecars: Set[str] = set()
+    is_move = config.operation == "move"
+
+    for i, meta in enumerate(metas, start=1):
+        if cancel_check and cancel_check():
+            plan.cancelled = True
+            return plan
+        if progress_cb and (i == 1 or i % 10 == 0 or i == total_src):
+            progress_cb(i, max(total_src, 1), f"Analyzuji duplikáty a polohu ({i}/{total_src}): {meta.path.name}")
+
+        # Přeskočení nulových nebo příliš malých souborů (ikony, miniatury)
+        if meta.file_size == 0 or (min_bytes > 0 and meta.file_size < min_bytes):
+            plan.actions.append(
+                PlannedAction(
+                    source=meta.path,
+                    destination=None,
+                    kind="skip",
+                    file_size=meta.file_size,
+                    date_source=meta.date_source,
+                    capture_dt=meta.capture_dt,
+                    location_label="",
+                    reason="Prázdný soubor (0 B)" if meta.file_size == 0 else f"Malý soubor (< {config.min_file_size_kb} KB)",
+                )
+            )
+            continue
+
+        # Volitelný filtr období (od–do)
+        if config.date_from is not None or config.date_to is not None:
+            file_day = meta.capture_dt.date() if meta.capture_dt else None
+            out_of_range = (
+                file_day is None
+                or (config.date_from is not None and file_day < config.date_from)
+                or (config.date_to is not None and file_day > config.date_to)
+            )
+            if out_of_range:
+                plan.actions.append(
+                    PlannedAction(
+                        source=meta.path,
+                        destination=None,
+                        kind="skip",
+                        file_size=meta.file_size,
+                        date_source=meta.date_source,
+                        capture_dt=meta.capture_dt,
+                        location_label="",
+                        reason="Mimo zvolené období",
+                    )
+                )
+                continue
+
+        location: Optional[OfflineLocation] = None
+        loc_label = ""
+        if geocoder is not None and meta.gps is not None:
+            location = geocoder.lookup(meta.gps)
+            if location:
+                loc_label = location.label
+
+        matched_orig, match_type, partial_h, full_h, dhash = dup_index.find_match(
+            meta.path,
+            meta.file_size,
+            meta.is_video,
+        )
+
+        if matched_orig is not None:
+            kind = "duplicate_exact" if match_type == "exact" else "duplicate_visual"
+            reason = "Přesný duplikát (SHA-256)" if match_type == "exact" else "Vizuálně shodná fotka (dHash)"
+            if config.duplicate_action == "skip":
+                plan.actions.append(
+                    PlannedAction(
+                        source=meta.path,
+                        destination=None,
+                        kind="skip",
+                        file_size=meta.file_size,
+                        date_source=meta.date_source,
+                        capture_dt=meta.capture_dt,
+                        location_label=loc_label,
+                        original_ref=matched_orig.target_file,
+                        reason=f"{reason} – přeskočeno",
+                    )
+                )
+            else:
+                # KLÍČOVÉ PRAVIDLO: duplikát jde do stejné složky jako originál, do podsložky duplikáty
+                dup_dir = matched_orig.target_folder / dup_folder_name
+                dest_path = _reserve_unique_path(dup_dir, meta.path.name, reserved_paths)
+                sc_list = (
+                    _plan_sidecars(meta.path, dest_path, claimed_sidecars, reserved_paths, is_move)
+                    if config.pair_sidecars
+                    else []
+                )
+                dup_reason = f"{reason} (+{len(sc_list)} sidecar)" if sc_list else reason
+                plan.actions.append(
+                    PlannedAction(
+                        source=meta.path,
+                        destination=dest_path,
+                        kind=kind,
+                        file_size=meta.file_size,
+                        date_source=meta.date_source,
+                        capture_dt=meta.capture_dt,
+                        location_label=loc_label,
+                        original_ref=matched_orig.target_file,
+                        reason=dup_reason,
+                        sidecars=sc_list,
+                    )
+                )
+            continue
+
+        # Originál — určíme jeho cílovou složku a případně přejmenovaný název
+        album_name = album_by_path.get(meta.path)
+        rel_parts = compute_relative_folder_parts(meta.capture_dt, location, config, album_name=album_name)
+        target_folder = config.dest_dir.joinpath(*rel_parts)
+        tag_for_file = album_name if config.album_mode == "filename_tag" else None
+        target_filename = format_target_filename(
+            meta.path.name,
+            meta.capture_dt,
+            config.rename_mode,
+            album_tag=tag_for_file,
+        )
+
+        # Pokud třídíme na místě a soubor už přesně v té složce (a se stejným názvem) je, neduplikujme ho
+        if same_root and meta.path.parent.resolve() == target_folder.resolve() and meta.path.name == target_filename:
+            reserved_paths.add(str(meta.path).lower())
+            if config.pair_sidecars:
+                for sc in find_sidecars_for_media(meta.path):
+                    claimed_sidecars.add(str(sc.resolve()).lower())
+            dup_index.register_original(
+                source_path=meta.path,
+                target_folder=target_folder,
+                target_file=meta.path,
+                file_size=meta.file_size,
+                is_video=meta.is_video,
+                partial_hash=partial_h,
+                full_hash=full_h,
+                dhash=dhash,
+            )
+            plan.actions.append(
+                PlannedAction(
+                    source=meta.path,
+                    destination=meta.path,
+                    kind="in_place",
+                    file_size=meta.file_size,
+                    date_source=meta.date_source,
+                    capture_dt=meta.capture_dt,
+                    location_label=loc_label,
+                    reason="Již ve správné složce",
+                )
+            )
+            continue
+
+        dest_path = _reserve_unique_path(target_folder, target_filename, reserved_paths)
+        sc_list = (
+            _plan_sidecars(meta.path, dest_path, claimed_sidecars, reserved_paths, is_move)
+            if config.pair_sidecars
+            else []
+        )
+        orig_reason = f"Originál (+{len(sc_list)} sidecar)" if sc_list else "Originál"
+        dup_index.register_original(
+            source_path=meta.path,
+            target_folder=target_folder,
+            target_file=dest_path,
+            file_size=meta.file_size,
+            is_video=meta.is_video,
+            partial_hash=partial_h,
+            full_hash=full_h,
+            dhash=dhash,
+        )
+        plan.actions.append(
+            PlannedAction(
+                source=meta.path,
+                destination=dest_path,
+                kind="original",
+                file_size=meta.file_size,
+                date_source=meta.date_source,
+                capture_dt=meta.capture_dt,
+                location_label=loc_label,
+                reason=orig_reason,
+                sidecars=sc_list,
+            )
+        )
+
+    # 4) Ostatní soubory mimo fotky/videa (PDF, dokumenty…) -> do složky bokem se zachováním nadřazených složek
+    if config.move_other_files and other_files:
+        other_root = config.dest_dir / other_folder_name
+        src_resolved = config.source_dir.resolve()
+        total_other = len(other_files)
+        for idx, of in enumerate(other_files, start=1):
+            if cancel_check and cancel_check():
+                plan.cancelled = True
+                return plan
+            if progress_cb and (idx == 1 or idx % 20 == 0 or idx == total_other):
+                progress_cb(idx, max(total_other, 1), f"Zařazuji ostatní soubory ({idx}/{total_other}): {of.name}")
+
+            # Nepřesouvat sidecar soubory, které už patří k roztříděné fotce
+            if str(of.resolve()).lower() in claimed_sidecars:
+                continue
+
+            try:
+                sz = of.stat().st_size
+            except OSError:
+                sz = 0
+
+            try:
+                rel_parent = of.resolve().relative_to(src_resolved).parent
+            except ValueError:
+                rel_parent = Path(".")
+
+            target_dir = other_root / rel_parent if rel_parent != Path(".") else other_root
+            dest_path = _reserve_unique_path(target_dir, of.name, reserved_paths)
+            plan.actions.append(
+                PlannedAction(
+                    source=of,
+                    destination=dest_path,
+                    kind="other",
+                    file_size=sz,
+                    date_source="—",
+                    capture_dt=None,
+                    location_label="",
+                    reason="Ostatní soubor (zachovaná struktura složek)",
+                )
+            )
+            plan.total_scanned += 1
+
+    return plan
+
+
+def execute_sort_plan(
+    plan: SortPlan,
+    progress_cb: Optional[ProgressCallback] = None,
+    cancel_check: Optional[CancelCheck] = None,
+) -> ExecutionResult:
+    """Provede naplánované kopírování nebo přesun a uloží žurnál pro funkci Zpět (Undo)."""
+    result = ExecutionResult()
+    config = plan.config
+    actionable = [
+        a
+        for a in plan.actions
+        if a.kind in ("original", "duplicate_exact", "duplicate_visual", "other") and a.destination
+    ]
+    total = len(actionable)
+    undo_records: List[Dict[str, str]] = []
+
+    for i, act in enumerate(actionable, start=1):
+        if cancel_check and cancel_check():
+            result.cancelled = True
+            break
+
+        assert act.destination is not None
+        if progress_cb and (i == 1 or i % 5 == 0 or i == total):
+            verb = "Přesouvám" if config.operation == "move" else "Kopíruji"
+            progress_cb(i, max(total, 1), f"{verb} ({i}/{total}): {act.source.name}")
+
+        try:
+            act.destination.parent.mkdir(parents=True, exist_ok=True)
+            if config.operation == "move":
+                shutil.move(str(act.source), str(act.destination))
+            else:
+                shutil.copy2(str(act.source), str(act.destination))
+
+            undo_records.append({"source": str(act.source), "destination": str(act.destination)})
+            result.processed += 1
+            if act.kind == "original":
+                result.originals_done += 1
+            elif act.kind == "other":
+                result.others_done += 1
+            else:
+                result.duplicates_done += 1
+
+            # Přesunout/zkopírovat i párové sidecar soubory (.xmp, .aae)
+            for sc_src, sc_dst in act.sidecars:
+                try:
+                    if not sc_src.exists():
+                        continue
+                    sc_dst.parent.mkdir(parents=True, exist_ok=True)
+                    if config.operation == "move":
+                        shutil.move(str(sc_src), str(sc_dst))
+                    else:
+                        shutil.copy2(str(sc_src), str(sc_dst))
+                    undo_records.append({"source": str(sc_src), "destination": str(sc_dst)})
+                    result.sidecars_done += 1
+                except Exception as sc_exc:
+                    result.errors.append(f"{sc_src.name}: {sc_exc}")
+        except Exception as exc:
+            result.errors.append(f"{act.source.name}: {exc}")
+
+    result.skipped = plan.skipped_count
+
+    # Volitelně smazat vyprázdněné podsložky ve zdroji po přesunu
+    if config.operation == "move" and config.remove_empty_source_dirs and not result.cancelled:
+        _cleanup_empty_dirs(config.source_dir, keep_root=True)
+
+    # Uložení Undo žurnálu
+    if undo_records:
+        try:
+            config.dest_dir.mkdir(parents=True, exist_ok=True)
+            journal_path = config.dest_dir / UNDO_FILENAME
+            payload = {
+                "timestamp": datetime.now().isoformat(timespec="seconds"),
+                "operation": config.operation,
+                "source_dir": str(config.source_dir),
+                "dest_dir": str(config.dest_dir),
+                "records": undo_records,
+            }
+            journal_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            result.undo_journal_path = journal_path
+        except Exception:
+            pass
+
+    return result
+
+
+def undo_last_run(journal_path: Path) -> Tuple[int, List[str]]:
+    """Vrátí poslední akci podle uloženého žurnálu."""
+    if not journal_path.exists():
+        return 0, ["Žurnál poslední akce nebyl nalezen."]
+
+    data = json.loads(journal_path.read_text(encoding="utf-8"))
+    operation = data.get("operation", "copy")
+    records = data.get("records", [])
+    dest_dir = Path(data.get("dest_dir", journal_path.parent))
+
+    reverted = 0
+    errors: List[str] = []
+
+    for rec in reversed(records):
+        src = Path(rec["source"])
+        dst = Path(rec["destination"])
+        try:
+            if operation == "move":
+                if dst.exists():
+                    src.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(dst), str(src))
+                    reverted += 1
+            else:
+                # U kopírování smažeme kopii v cíli jen pokud originál stále existuje
+                if dst.exists() and src.exists():
+                    dst.unlink()
+                    reverted += 1
+        except Exception as exc:
+            errors.append(f"{dst.name}: {exc}")
+
+    try:
+        journal_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+    _cleanup_empty_dirs(dest_dir, keep_root=True)
+    return reverted, errors
+
+
+def _cleanup_empty_dirs(root: Path, keep_root: bool = True) -> None:
+    if not root.exists():
+        return
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+        current = Path(dirpath)
+        if keep_root and current.resolve() == root.resolve():
+            continue
+        try:
+            if not any(current.iterdir()):
+                current.rmdir()
+        except OSError:
+            pass
+
+
+def export_plan_to_csv(plan: SortPlan, csv_path: Path) -> None:
+    """Exportuje plán/výsledky do CSV s UTF-8 BOM (správná česká diakritika v Excelu)."""
+    with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f, delimiter=";")
+        writer.writerow([
+            "Typ",
+            "Zdrojový soubor",
+            "Cílový soubor",
+            "Zdroj data",
+            "Datum pořízení",
+            "Poloha (offline)",
+            "Velikost (B)",
+            "Poznámka",
+            "Původní originál",
+        ])
+        for a in plan.actions:
+            writer.writerow([
+                a.kind,
+                str(a.source),
+                str(a.destination) if a.destination else "",
+                a.date_source,
+                a.capture_dt.strftime("%Y-%m-%d %H:%M:%S") if a.capture_dt else "",
+                a.location_label,
+                a.file_size,
+                a.reason,
+                str(a.original_ref) if a.original_ref else "",
+            ])

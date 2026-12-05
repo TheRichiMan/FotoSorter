@@ -1,0 +1,6 @@
+Pillow>=10.0.0
+pillow-heif>=1.0.0
+reverse-geocode>=1.6.5
+
+# Volitelně pro sestavení přenosného FotoTridic.exe:
+# pyinstaller>=6.0.0
