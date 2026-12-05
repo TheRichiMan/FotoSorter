@@ -1,4 +1,4 @@
-"""Rychlá detekce přesných (SHA-256) i vizuálně shodných (dHash) duplikátů — 100% offline, bez AI."""
+"""Rychlá detekce přesných (SHA-256) i vizuálně shodných (dHash) duplikátů."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ def compute_full_sha256(path: Path) -> str:
 
 
 def compute_dhash(path: Path, hash_size: int = 8) -> Optional[int]:
-    """Klasický matematický 64bitový dHash (difference hash) — čistá matematika, nulové AI.
+    """Klasický matematický 64bitový dHash (difference hash).
 
     Odolný vůči změně rozlišení nebo JPEG rekompresi stejné fotky.
     """
@@ -137,7 +137,7 @@ class DuplicateIndex:
                     if full_h is not None and self._ensure_full(orig) == full_h:
                         return orig, "exact", partial_h, full_h, None
 
-        # 2) Volitelný vizuální duplikát (pouze pro fotky, dHash bez AI)
+        # 2) Volitelný vizuální duplikát (pouze pro fotky, dHash)
         if self.check_visual and not is_video:
             dh = compute_dhash(path)
             if dh is not None:

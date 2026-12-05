@@ -1,4 +1,4 @@
-"""Jednoduché české grafické rozhraní pro FotoTřídič — 100% offline, bez AI."""
+"""Grafické rozhraní pro FotoTřídič."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -35,7 +36,7 @@ from .sorter import (
     undo_last_run,
 )
 
-APP_TITLE = "FotoTřídič — Offline třídění fotek bez AI"
+APP_TITLE = "FotoTřídič — Třídění fotek, videí a duplikátů"
 
 
 def _get_app_dir() -> Path:
@@ -67,8 +68,8 @@ class FotoTridicApp(tk.Tk):
         _enable_dpi_awareness()
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("1040x840")
-        self.minsize(930, 760)
+        self.geometry("1040x830")
+        self.minsize(900, 680)
         self.configure(bg="#F3F5F8")
         if ICON_FILE.exists():
             try:
@@ -80,6 +81,7 @@ class FotoTridicApp(tk.Tk):
         self._cancel_event = threading.Event()
         self._current_plan: Optional[SortPlan] = None
         self._last_undo_journal: Optional[Path] = None
+        self._last_ui_tick: float = 0.0
 
         self._setup_styles()
         self._init_vars()
@@ -149,6 +151,10 @@ class FotoTridicApp(tk.Tk):
         self.var_example_dup = tk.StringVar()
         self.var_example_other = tk.StringVar()
         self.var_status = tk.StringVar(value="Připraveno. Vyber zdrojovou a cílovou složku.")
+        self.var_phase = tk.StringVar(value="Připraveno")
+        self.var_pct_text = tk.StringVar(value="0 %")
+        self.var_current_item = tk.StringVar(value="—")
+        self.var_current_dest = tk.StringVar(value="Vyber zdrojovou a cílovou složku a klikni na Náhled nanečisto nebo Spustit třídění.")
         self.var_filter = tk.StringVar(value="all")
 
         # Mapy label -> klíč
@@ -164,9 +170,9 @@ class FotoTridicApp(tk.Tk):
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
-        # Hlavička
-        header = tk.Frame(self, bg="#1E3A5F", height=54)
-        header.pack(fill="x")
+        # 1) Hlavička nahoře
+        header = tk.Frame(self, bg="#1E3A5F", height=50)
+        header.pack(fill="x", side="top")
         header.pack_propagate(False)
 
         tk.Label(
@@ -175,30 +181,22 @@ class FotoTridicApp(tk.Tk):
             bg="#1E3A5F",
             fg="#FFFFFF",
             font=("Segoe UI", 14, "bold"),
-        ).pack(side="left", padx=(12, 8), pady=10)
+        ).pack(side="left", padx=(12, 8), pady=8)
 
         tk.Label(
             header,
-            text="Třídění fotek podle času, polohy a chytré řešení duplikátů",
+            text="Třídění fotek, videí a dokumentů podle času, polohy a složek + správa duplikátů",
             bg="#1E3A5F",
             fg="#CBD5E1",
             font=("Segoe UI", 10),
-        ).pack(side="left", pady=12)
+        ).pack(side="left", pady=10)
 
-        badge = tk.Label(
-            header,
-            text="  100% OFFLINE  •  BEZ AI  ",
-            bg="#15803D",
-            fg="#FFFFFF",
-            font=("Segoe UI", 9, "bold"),
-            padx=8,
-            pady=3,
-        )
-        badge.pack(side="right", padx=16, pady=14)
+        # 2) Spodní panel s tlačítky, progressbarem a živým detailem VŽDY ukotvený dole!
+        self._build_bottom_bar()
 
-        # Notebook se třemi záložkami
+        # 3) Notebook se třemi záložkami uprostřed
         self.notebook = ttk.Notebook(self)
-        self.notebook.pack(fill="both", expand=True, padx=14, pady=(10, 6))
+        self.notebook.pack(fill="both", expand=True, padx=14, pady=(8, 6))
 
         self.tab_settings = ttk.Frame(self.notebook)
         self.tab_preview = ttk.Frame(self.notebook)
@@ -207,16 +205,15 @@ class FotoTridicApp(tk.Tk):
             get_default_folder=lambda: self.var_dest.get() or self.var_source.get(),
             get_dup_folder_name=lambda: self.var_dup_folder.get().strip() or "duplikáty",
             get_include_videos=lambda: self.var_include_videos.get(),
-            set_status=lambda msg: self.var_status.set(msg),
-            set_progress=lambda pct: self.progress.configure(value=max(0, min(100, pct))),
+            set_status=self._set_cleaner_status,
+            set_progress=self._set_cleaner_progress,
         )
         self.notebook.add(self.tab_settings, text="  1. Nastavení třídění  ")
-        self.notebook.add(self.tab_preview, text="  2. Náhled a výsledky  ")
+        self.notebook.add(self.tab_preview, text="  2. Průběh, náhled a výsledky  ")
         self.notebook.add(self.tab_cleaner, text="  3. Promazat duplikáty  ")
 
         self._build_settings_tab()
         self._build_preview_tab()
-        self._build_bottom_bar()
 
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
         self.bind("<Key>", self._on_global_key)
@@ -424,7 +421,7 @@ class FotoTridicApp(tk.Tk):
         bottom_cards.columnconfigure(1, weight=2)
 
         # Karta 3: Duplikáty
-        card_dups = ttk.LabelFrame(bottom_cards, text="  Duplikáty (bez AI)  ", padding=(12, 8))
+        card_dups = ttk.LabelFrame(bottom_cards, text="  Duplikáty  ", padding=(12, 6))
         card_dups.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
 
         ttk.Radiobutton(
@@ -580,6 +577,24 @@ class FotoTridicApp(tk.Tk):
         )
         self.btn_export_csv.pack(side="right")
 
+        # Živý průběžný výpis operací (vidíš v reálném čase každou fotku a přesun)
+        log_frame = ttk.LabelFrame(parent, text="  Živý průběh operací  ", padding=(8, 4))
+        log_frame.pack(fill="x", padx=6, pady=(0, 6))
+        self.live_log = tk.Listbox(
+            log_frame,
+            height=4,
+            bg="#F8FAFC",
+            fg="#0F172A",
+            font=("Consolas", 9),
+            bd=0,
+            highlightthickness=0,
+            activestyle="none",
+        )
+        log_sb = ttk.Scrollbar(log_frame, orient="vertical", command=self.live_log.yview)
+        self.live_log.configure(yscrollcommand=log_sb.set)
+        self.live_log.pack(side="left", fill="x", expand=True)
+        log_sb.pack(side="right", fill="y")
+
         # Tabulka náhledu
         table_frame = ttk.Frame(parent)
         table_frame.pack(fill="both", expand=True, padx=6, pady=(0, 6))
@@ -617,11 +632,11 @@ class FotoTridicApp(tk.Tk):
         table_frame.columnconfigure(0, weight=1)
 
     def _build_bottom_bar(self) -> None:
-        bar = tk.Frame(self, bg="#E8EDF3", highlightbackground="#CFD8E3", highlightthickness=1)
+        bar = tk.Frame(self, bg="#E8EDF3", highlightbackground="#CBD5E1", highlightthickness=1)
         bar.pack(fill="x", side="bottom")
 
         btn_row = tk.Frame(bar, bg="#E8EDF3")
-        btn_row.pack(fill="x", padx=14, pady=(10, 6))
+        btn_row.pack(fill="x", padx=14, pady=(8, 6))
 
         self.btn_dry_run = ttk.Button(
             btn_row,
@@ -657,20 +672,71 @@ class FotoTridicApp(tk.Tk):
         )
         self.btn_undo.pack(side="right")
 
-        prog_row = tk.Frame(bar, bg="#E8EDF3")
-        prog_row.pack(fill="x", padx=14, pady=(0, 10))
-
-        self.progress = ttk.Progressbar(prog_row, mode="determinate")
-        self.progress.pack(fill="x", pady=(0, 4))
+        # Řádek s názvem fáze + procenta a počet souborů
+        prog_hdr = tk.Frame(bar, bg="#E8EDF3")
+        prog_hdr.pack(fill="x", padx=14, pady=(0, 2))
 
         tk.Label(
-            prog_row,
-            textvariable=self.var_status,
+            prog_hdr,
+            textvariable=self.var_phase,
             bg="#E8EDF3",
-            fg="#334155",
-            font=("Segoe UI", 9),
+            fg="#0F172A",
+            font=("Segoe UI", 9, "bold"),
             anchor="w",
-        ).pack(fill="x")
+        ).pack(side="left")
+
+        tk.Label(
+            prog_hdr,
+            textvariable=self.var_pct_text,
+            bg="#E8EDF3",
+            fg="#1E3A8A",
+            font=("Segoe UI", 9, "bold"),
+            anchor="e",
+        ).pack(side="right")
+
+        # Výrazný progressbar
+        prog_row = tk.Frame(bar, bg="#E8EDF3")
+        prog_row.pack(fill="x", padx=14, pady=(0, 6))
+
+        self.progress = ttk.Progressbar(prog_row, mode="determinate", maximum=100)
+        self.progress.pack(fill="x", ipady=3)
+
+        # Bílý box s detailem: jaká fotka/soubor se právě řeší a kam se přesouvá
+        detail_box = tk.Frame(bar, bg="#FFFFFF", highlightbackground="#CBD5E1", highlightthickness=1)
+        detail_box.pack(fill="x", padx=14, pady=(0, 8))
+        detail_box.columnconfigure(1, weight=1)
+
+        tk.Label(
+            detail_box,
+            text="Právě zpracovávám:",
+            bg="#FFFFFF",
+            fg="#475569",
+            font=("Segoe UI", 9),
+        ).grid(row=0, column=0, sticky="w", padx=(10, 8), pady=(4, 1))
+        tk.Label(
+            detail_box,
+            textvariable=self.var_current_item,
+            bg="#FFFFFF",
+            fg="#0F172A",
+            font=("Consolas", 9, "bold"),
+            anchor="w",
+        ).grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=(4, 1))
+
+        tk.Label(
+            detail_box,
+            text="Kam / co se děje:",
+            bg="#FFFFFF",
+            fg="#475569",
+            font=("Segoe UI", 9),
+        ).grid(row=1, column=0, sticky="w", padx=(10, 8), pady=(1, 4))
+        tk.Label(
+            detail_box,
+            textvariable=self.var_current_dest,
+            bg="#FFFFFF",
+            fg="#1D4ED8",
+            font=("Consolas", 9),
+            anchor="w",
+        ).grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=(1, 4))
 
     # ------------------------------------------------------------------ Interakce
     def _browse_source(self) -> None:
@@ -793,6 +859,37 @@ class FotoTridicApp(tk.Tk):
             self._last_undo_journal = None
             self.btn_undo.configure(state="disabled")
 
+    def _set_cleaner_status(self, msg: str) -> None:
+        self.var_status.set(msg)
+        self.var_phase.set("Správa duplikátů")
+        self.var_current_dest.set(msg)
+
+    def _set_cleaner_progress(self, pct: int) -> None:
+        val = max(0, min(100, pct))
+        self.progress["value"] = val
+        self.var_pct_text.set(f"{val} %")
+
+    def _append_live_log(self, line: str) -> None:
+        try:
+            if self.live_log.size() >= 400:
+                self.live_log.delete(0, 99)
+            self.live_log.insert("end", line)
+            self.live_log.yview_moveto(1.0)
+        except Exception:
+            pass
+
+    def _reset_live_progress(self, start_phase: str) -> None:
+        self._last_ui_tick = 0.0
+        self.progress["value"] = 0
+        self.var_phase.set(start_phase)
+        self.var_pct_text.set("0 %")
+        self.var_current_item.set("Zahajuji…")
+        self.var_current_dest.set("Čekej prosím…")
+        try:
+            self.live_log.delete(0, "end")
+        except Exception:
+            pass
+
     def _update_progress_safe(self, current: int, total: int, message: str) -> None:
         def _apply() -> None:
             pct = int((current / max(total, 1)) * 100)
@@ -801,9 +898,36 @@ class FotoTridicApp(tk.Tk):
 
         self.after(0, _apply)
 
+    def _update_detail_safe(
+        self,
+        phase: str,
+        current: int,
+        total: int,
+        item_text: str,
+        action_text: str,
+    ) -> None:
+        now = time.monotonic()
+        is_edge = current <= 1 or current >= total
+        if not is_edge and (now - self._last_ui_tick) < 0.03:
+            return
+        self._last_ui_tick = now
+
+        def _apply() -> None:
+            pct = max(0, min(100, int((current / max(total, 1)) * 100)))
+            self.progress["value"] = pct
+            self.var_phase.set(phase)
+            self.var_pct_text.set(f"{pct} %   ({current} / {total})")
+            self.var_current_item.set(item_text)
+            self.var_current_dest.set(action_text)
+            if current > 0:
+                self._append_live_log(f"[{current}/{total}] {phase}:  {item_text}   |   {action_text}")
+
+        self.after(0, _apply)
+
     def _cancel_work(self) -> None:
         self._cancel_event.set()
-        self.var_status.set("Ruším operaci, čekej prosím...")
+        self.var_phase.set("Ruším operaci…")
+        self.var_current_dest.set("Čekám na dokončení rozpracovaného souboru…")
 
     # ------------------------------------------------------------------ Dry-run
     def _start_dry_run(self) -> None:
@@ -812,7 +936,7 @@ class FotoTridicApp(tk.Tk):
             return
         self._cancel_event.clear()
         self._set_busy(True)
-        self.progress["value"] = 0
+        self._reset_live_progress("Náhled nanečisto — zahajuji…")
         self.notebook.select(self.tab_preview)
 
         def _worker() -> None:
@@ -821,6 +945,7 @@ class FotoTridicApp(tk.Tk):
                     cfg,
                     progress_cb=self._update_progress_safe,
                     cancel_check=self._cancel_event.is_set,
+                    detail_cb=self._update_detail_safe,
                 )
                 self.after(0, lambda: self._on_dry_run_finished(plan))
             except Exception as exc:
@@ -832,19 +957,28 @@ class FotoTridicApp(tk.Tk):
     def _on_dry_run_finished(self, plan: SortPlan) -> None:
         self._set_busy(False)
         self._current_plan = plan
-        self.progress["value"] = 100 if not plan.cancelled else 0
         self._refresh_preview_table()
         self.btn_export_csv.configure(state="normal" if plan.actions else "disabled")
 
         if plan.cancelled:
-            self.var_status.set("Náhled byl zrušen uživatelem.")
+            self.progress["value"] = 0
+            self.var_phase.set("Náhled zrušen")
+            self.var_pct_text.set("0 %")
+            self.var_current_item.set("—")
+            self.var_current_dest.set("Operace byla zrušena uživatelem.")
             return
 
+        self.progress["value"] = 100
         total_dups = plan.exact_dups_count + plan.visual_dups_count
-        self.var_status.set(
-            f"Náhled hotov (nic se zatím nepřesunulo): {plan.originals_count} originálů, "
-            f"{total_dups} duplikátů, {plan.skipped_count} přeskočeno."
+        summary = (
+            f"Originály: {plan.originals_count}, duplikáty: {total_dups}, "
+            f"ostatní: {plan.others_count}, přeskočeno: {plan.skipped_count} (zatím nic nepřesunuto)."
         )
+        self.var_phase.set("Náhled nanečisto dokončen")
+        self.var_pct_text.set(f"100 %   ({plan.total_scanned} souborů)")
+        self.var_current_item.set("Kontrola dokončena")
+        self.var_current_dest.set(summary)
+        self._append_live_log(f"✓ HOTOVO (náhled): {summary}")
 
     # ------------------------------------------------------------------ Ostrý běh
     def _start_run(self) -> None:
@@ -865,7 +999,7 @@ class FotoTridicApp(tk.Tk):
 
         self._cancel_event.clear()
         self._set_busy(True)
-        self.progress["value"] = 0
+        self._reset_live_progress("Příprava třídění…")
         self.notebook.select(self.tab_preview)
 
         def _worker() -> None:
@@ -874,6 +1008,7 @@ class FotoTridicApp(tk.Tk):
                     cfg,
                     progress_cb=self._update_progress_safe,
                     cancel_check=self._cancel_event.is_set,
+                    detail_cb=self._update_detail_safe,
                 )
                 if plan.cancelled:
                     self.after(0, lambda: self._on_run_finished(plan, ExecutionResult(cancelled=True)))
@@ -892,6 +1027,7 @@ class FotoTridicApp(tk.Tk):
                     plan,
                     progress_cb=self._update_progress_safe,
                     cancel_check=self._cancel_event.is_set,
+                    detail_cb=self._update_detail_safe,
                 )
                 self.after(0, lambda: self._on_run_finished(plan, res))
             except Exception as exc:
@@ -908,7 +1044,9 @@ class FotoTridicApp(tk.Tk):
         self._refresh_undo_button()
 
         if res.cancelled:
-            self.var_status.set(f"Přerušeno. Zpracováno {res.processed} souborů.")
+            self.var_phase.set("Třídění přerušeno")
+            self.var_current_item.set("—")
+            self.var_current_dest.set(f"Přerušeno uživatelem po zpracování {res.processed} souborů.")
             return
 
         self.progress["value"] = 100
@@ -926,14 +1064,21 @@ class FotoTridicApp(tk.Tk):
         if res.errors:
             msg += f"\n• Chyby: {len(res.errors)} (první: {res.errors[0]})"
 
-        self.var_status.set(
-            f"Hotovo! Originály: {res.originals_done}, duplikáty: {res.duplicates_done}, chyby: {len(res.errors)}."
+        done_summary = (
+            f"Celkem {verb}: {res.processed}  |  Originály: {res.originals_done}  |  "
+            f"Duplikáty: {res.duplicates_done}  |  Ostatní: {res.others_done}  |  Chyby: {len(res.errors)}"
         )
+        self.var_phase.set("Třídění dokončeno")
+        self.var_pct_text.set(f"100 %   ({res.processed} zpracováno)")
+        self.var_current_item.set("Hotovo")
+        self.var_current_dest.set(done_summary)
+        self._append_live_log(f"✓ HOTOVO: {done_summary}")
         messagebox.showinfo("Třídění dokončeno", msg)
 
     def _on_worker_error(self, err: str) -> None:
         self._set_busy(False)
-        self.var_status.set(f"Chyba: {err}")
+        self.var_phase.set("Chyba")
+        self.var_current_dest.set(err)
         messagebox.showerror("Chyba při zpracování", err)
 
     # ------------------------------------------------------------------ Undo

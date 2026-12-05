@@ -1,4 +1,4 @@
-"""Offline prohlížení a bezpečné promazávání duplikátů (včetně Koše Windows) — bez AI."""
+"""Prohlížení a bezpečné promazávání duplikátů (včetně Koše Windows)."""
 
 from __future__ import annotations
 
@@ -114,7 +114,7 @@ class DuplicatePair:
         if self.match_type == "exact":
             return "100% TOTOŽNÝ SOUBOR (SHA-256)"
         if self.match_type == "visual":
-            return "VIZUÁLNĚ SHODNÁ FOTKA (dHash bez AI)"
+            return "VIZUÁLNĚ SHODNÁ FOTKA (dHash)"
         return "DUPLIKÁT VE SLOŽCE DUPLIKÁTY"
 
 

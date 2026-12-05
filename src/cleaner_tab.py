@@ -1,4 +1,4 @@
-"""Záložka pro boční porovnání a bezpečné promazávání duplikátů — 100% offline, bez AI."""
+"""Záložka pro boční porovnání a bezpečné promazávání duplikátů."""
 
 from __future__ import annotations
 

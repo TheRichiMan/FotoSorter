@@ -1,4 +1,4 @@
-"""Extrakce EXIF, GPS a datumu z fotek, RAW i videí — 100% offline, bez AI."""
+"""Extrakce EXIF, GPS a datumu z fotek, RAW i videí."""
 
 from __future__ import annotations
 

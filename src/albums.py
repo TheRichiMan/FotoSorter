@@ -1,4 +1,4 @@
-"""Pravidlové rozpoznání specifických názvů složek (události/alba) od obecných složek — 100% offline, bez AI."""
+"""Pravidlové rozpoznání specifických názvů složek (události/alba) od obecných složek."""
 
 from __future__ import annotations
 

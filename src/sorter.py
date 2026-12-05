@@ -1,4 +1,4 @@
-"""Jádro třídění fotek, náhledu nanečisto (dry-run), spouštění a návratu (Undo) — 100% offline."""
+"""Jádro třídění fotek, náhledu nanečisto (dry-run), spouštění a návratu (Undo)."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from .geocoder import OfflineGeocoder, OfflineLocation, sanitize_folder_name
 from .metadata import VIDEO_EXTENSIONS, MediaMetadata, extract_metadata, find_sidecars_for_media, is_supported_media
 
 ProgressCallback = Callable[[int, int, str], None]
+DetailProgressCallback = Callable[[str, int, int, str, str], None]
 CancelCheck = Callable[[], bool]
 
 UNDO_FILENAME = ".fototridic_posledni_akce.json"
@@ -45,7 +46,7 @@ LOCATION_FORMAT_LABELS: Dict[str, str] = {
 
 PRIMARY_MODE_LABELS: Dict[str, str] = {
     "time": "Podle času",
-    "location": "Podle polohy (GPS offline)",
+    "location": "Podle polohy (GPS)",
     "time_location": "Čas → Poloha",
     "location_time": "Poloha → Čas",
 }
@@ -562,10 +563,18 @@ def _quality_sort_key(meta: MediaMetadata) -> Tuple[int, int, int, int, int, str
     return (has_real_date, has_gps, neg_pixels, neg_size, name_len, str(meta.path).lower())
 
 
+def _rel_display(path: Path, root: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(root.resolve()))
+    except ValueError:
+        return str(path)
+
+
 def build_sort_plan(
     config: SortConfig,
     progress_cb: Optional[ProgressCallback] = None,
     cancel_check: Optional[CancelCheck] = None,
+    detail_cb: Optional[DetailProgressCallback] = None,
 ) -> SortPlan:
     """Sestaví kompletní plán třídění (využívá se pro Náhled nanečisto i pro ostrý běh)."""
     plan = SortPlan(config=config)
@@ -576,6 +585,8 @@ def build_sort_plan(
 
     if progress_cb:
         progress_cb(0, 1, "Vyhledávám fotky, videa a ostatní soubory...")
+    if detail_cb:
+        detail_cb("Prohledávání zdrojové složky", 0, 1, str(config.source_dir), "Hledám soubory v podsložkách…")
 
     skip_names = {dup_folder_name.lower(), other_folder_name.lower()} if same_root else None
     source_files, other_files = _collect_source_files(
@@ -610,6 +621,14 @@ def build_sort_plan(
                 return plan
             if progress_cb and (i == 1 or i % 25 == 0 or i == total_ex):
                 progress_cb(i, max(total_ex, 1), f"Indexuji existující cílovou složku ({i}/{total_ex})...")
+            if detail_cb:
+                detail_cb(
+                    "Kontrola existujících souborů v cíli",
+                    i,
+                    max(total_ex, 1),
+                    _rel_display(ef, config.dest_dir),
+                    "Registruji již roztříděný soubor pro kontrolu duplikátů…",
+                )
             try:
                 sz = ef.stat().st_size
             except OSError:
@@ -634,6 +653,15 @@ def build_sort_plan(
             return plan
         if progress_cb and (i == 1 or i % 10 == 0 or i == total_src):
             progress_cb(i, max(total_src, 1), f"Čtu EXIF a metadata ({i}/{total_src}): {path.name}")
+        if detail_cb:
+            kind_lbl = "Video" if path.suffix.lower() in VIDEO_EXTENSIONS else "Fotka"
+            detail_cb(
+                "Čtení metadat a EXIF",
+                i,
+                max(total_src, 1),
+                f"{_rel_display(path, config.source_dir)}  [{kind_lbl}]",
+                "Čtu datum pořízení a GPS souřadnice…",
+            )
         metas.append(extract_metadata(path, use_mtime_fallback=config.use_mtime_fallback))
 
     # Předpočítáme specifické názvy původních složek (pokud je funkce zapnutá)
@@ -669,6 +697,14 @@ def build_sort_plan(
             return plan
         if progress_cb and (i == 1 or i % 10 == 0 or i == total_src):
             progress_cb(i, max(total_src, 1), f"Analyzuji duplikáty a polohu ({i}/{total_src}): {meta.path.name}")
+        if detail_cb:
+            detail_cb(
+                "Hledání duplikátů a výpočet cílových složek",
+                i,
+                max(total_src, 1),
+                _rel_display(meta.path, config.source_dir),
+                "Kontroluji otisk souboru a cílovou složku…",
+            )
 
         # Přeskočení nulových nebo příliš malých souborů (ikony, miniatury)
         if meta.file_size == 0 or (min_bytes > 0 and meta.file_size < min_bytes):
@@ -849,6 +885,14 @@ def build_sort_plan(
                 return plan
             if progress_cb and (idx == 1 or idx % 20 == 0 or idx == total_other):
                 progress_cb(idx, max(total_other, 1), f"Zařazuji ostatní soubory ({idx}/{total_other}): {of.name}")
+            if detail_cb:
+                detail_cb(
+                    "Zařazování ostatních souborů (PDF, dokumenty…)",
+                    idx,
+                    max(total_other, 1),
+                    f"{_rel_display(of, config.source_dir)}  [Ostatní]",
+                    f"Cíl  →  {other_folder_name}",
+                )
 
             # Nepřesouvat sidecar soubory, které už patří k roztříděné fotce
             if str(of.resolve()).lower() in claimed_sidecars:
@@ -887,6 +931,7 @@ def execute_sort_plan(
     plan: SortPlan,
     progress_cb: Optional[ProgressCallback] = None,
     cancel_check: Optional[CancelCheck] = None,
+    detail_cb: Optional[DetailProgressCallback] = None,
 ) -> ExecutionResult:
     """Provede naplánované kopírování nebo přesun a uloží žurnál pro funkci Zpět (Undo)."""
     result = ExecutionResult()
@@ -898,6 +943,14 @@ def execute_sort_plan(
     ]
     total = len(actionable)
     undo_records: List[Dict[str, str]] = []
+    phase_title = "Přesouvání souborů" if config.operation == "move" else "Kopírování souborů"
+    verb = "Přesouvám" if config.operation == "move" else "Kopíruji"
+    kind_names = {
+        "original": "Originál",
+        "duplicate_exact": "Duplikát",
+        "duplicate_visual": "Vizuální duplikát",
+        "other": "Ostatní soubor",
+    }
 
     for i, act in enumerate(actionable, start=1):
         if cancel_check and cancel_check():
@@ -906,8 +959,18 @@ def execute_sort_plan(
 
         assert act.destination is not None
         if progress_cb and (i == 1 or i % 5 == 0 or i == total):
-            verb = "Přesouvám" if config.operation == "move" else "Kopíruji"
             progress_cb(i, max(total, 1), f"{verb} ({i}/{total}): {act.source.name}")
+        if detail_cb:
+            k_lbl = kind_names.get(act.kind, act.kind)
+            src_rel = _rel_display(act.source, config.source_dir)
+            dst_rel = _rel_display(act.destination, config.dest_dir)
+            detail_cb(
+                phase_title,
+                i,
+                max(total, 1),
+                f"{src_rel}  [{k_lbl}]",
+                f"{verb} do  →  {dst_rel}",
+            )
 
         try:
             act.destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1031,7 +1094,7 @@ def export_plan_to_csv(plan: SortPlan, csv_path: Path) -> None:
             "Cílový soubor",
             "Zdroj data",
             "Datum pořízení",
-            "Poloha (offline)",
+            "Poloha",
             "Velikost (B)",
             "Poznámka",
             "Původní originál",
