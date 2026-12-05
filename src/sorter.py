@@ -25,10 +25,10 @@ CancelCheck = Callable[[], bool]
 UNDO_FILENAME = ".fototridic_posledni_akce.json"
 
 TIME_FORMAT_LABELS: Dict[str, str] = {
+    "Y": "Jen roky  (2024)",
     "Y/YM": "Rok / Rok-Měsíc  (2024 / 2024-05)",
     "Y/M_name": "Rok / Měsíc název  (2024 / 05 - Květen)",
     "YM": "Rok-Měsíc  (2024-05)",
-    "Y": "Jen rok  (2024)",
     "Y/YM/YMD": "Rok / Měsíc / Den  (2024 / 2024-05 / 2024-05-14)",
     "Y/M/D": "Rok / Měsíc / Den krátce  (2024 / 05 / 14)",
     "Y/M_name/D": "Rok / Měsíc název / Den  (2024 / 05 - Květen / 14)",
@@ -57,9 +57,11 @@ RENAME_MODE_LABELS: Dict[str, str] = {
 }
 
 ALBUM_MODE_LABELS: Dict[str, str] = {
-    "subfolder": "Podsložka události uvnitř měsíce/polohy  (…\\2024-05\\Svatba\\foto.jpg)",
-    "filename_tag": "Štítek před názvem fotky  (…\\2024-05\\Svatba_foto.jpg)",
-    "ignore": "Ignorovat původní názvy složek  (…\\2024-05\\foto.jpg)",
+    "subfolder": "Podsložka v roce/měsíci/poloze  (např. 2024\\Svatba\\foto.jpg)",
+    "album_first": "Spešl složka nahoře → pak rok/čas  (např. Svatba\\2024\\foto.jpg)",
+    "standalone": "Spešl složka samostatně v kořeni  (Svatba\\foto.jpg, běžné do 2024\\…)",
+    "filename_tag": "Štítek před názvem fotky  (např. 2024\\Svatba_foto.jpg)",
+    "ignore": "Ignorovat původní názvy složek  (např. 2024\\foto.jpg)",
 }
 
 _DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_")
@@ -351,11 +353,17 @@ def compute_relative_folder_parts(
     else:
         base = time_parts
 
-    # Pokud uživatel chce zachovat specifický název původní složky jako podsložku (a neduplikuje polohu)
-    if config.album_mode == "subfolder" and album_name:
+    # Zachování specifických ("spešl") názvů původních složek (bez duplikování stejného názvu)
+    if album_name:
         existing_lower = {p.lower() for p in base}
-        if album_name.lower() not in existing_lower:
-            base = base + (album_name,)
+        if config.album_mode == "subfolder":
+            if album_name.lower() not in existing_lower:
+                base = base + (album_name,)
+        elif config.album_mode == "album_first":
+            if album_name.lower() not in existing_lower:
+                base = (album_name,) + base
+        elif config.album_mode == "standalone":
+            base = (album_name,)
 
     return base
 

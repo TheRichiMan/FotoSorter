@@ -628,6 +628,29 @@ class FotoTridicTests(unittest.TestCase):
         self.assertTrue((dst_tag / "2024" / "2024-07" / "Svatba_IMG_050.jpg").exists())
         self.assertTrue((dst_tag / "2024" / "2024-07" / "duplikáty" / "IMG_050.jpg").exists())
 
+        # Varianta C: Třídit JEN NA ROKY ("Y") + zachovat spešl názvy ("subfolder", "album_first", "standalone")
+        dst_yr = self.tmp / "cil_year_sub"
+        execute_sort_plan(build_sort_plan(SortConfig(
+            source_dir=self.src, dest_dir=dst_yr, primary_mode="time", time_format="Y", album_mode="subfolder"
+        )))
+        self.assertTrue((dst_yr / "2024" / "IMG_001.jpg").exists())
+        self.assertTrue((dst_yr / "2024" / "Svatba" / "IMG_050.jpg").exists())
+        self.assertTrue((dst_yr / "2024" / "Svatba" / "duplikáty" / "IMG_050.jpg").exists())
+
+        dst_af = self.tmp / "cil_album_first"
+        execute_sort_plan(build_sort_plan(SortConfig(
+            source_dir=self.src, dest_dir=dst_af, primary_mode="time", time_format="Y", album_mode="album_first"
+        )))
+        self.assertTrue((dst_af / "2024" / "IMG_001.jpg").exists())
+        self.assertTrue((dst_af / "Svatba" / "2024" / "IMG_050.jpg").exists())
+
+        dst_st = self.tmp / "cil_standalone"
+        execute_sort_plan(build_sort_plan(SortConfig(
+            source_dir=self.src, dest_dir=dst_st, primary_mode="time", time_format="Y", album_mode="standalone"
+        )))
+        self.assertTrue((dst_st / "2024" / "IMG_001.jpg").exists())
+        self.assertTrue((dst_st / "Svatba" / "IMG_050.jpg").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
