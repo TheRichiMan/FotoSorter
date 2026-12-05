@@ -30,6 +30,7 @@ from .sorter import (
     check_disk_space,
     execute_sort_plan,
     export_plan_to_csv,
+    format_source_rel,
     parse_user_date,
     preview_example_paths,
     preview_other_example,
@@ -119,7 +120,9 @@ class FotoTridicApp(tk.Tk):
 
     # ------------------------------------------------------------------ Proměnné
     def _init_vars(self) -> None:
-        self.var_source = tk.StringVar()
+        self._source_folders: List[str] = []
+        self._last_browse_dir: str = ""
+        self.var_sources_label = tk.StringVar(value="Zdrojové složky (0):")
         self.var_dest = tk.StringVar()
         self.var_recursive = tk.BooleanVar(value=True)
         self.var_include_videos = tk.BooleanVar(value=True)
@@ -202,7 +205,7 @@ class FotoTridicApp(tk.Tk):
         self.tab_preview = ttk.Frame(self.notebook)
         self.tab_cleaner = DuplicateCleanerTab(
             self.notebook,
-            get_default_folder=lambda: self.var_dest.get() or self.var_source.get(),
+            get_default_folder=lambda: self.var_dest.get() or (self._source_folders[0] if self._source_folders else ""),
             get_dup_folder_name=lambda: self.var_dup_folder.get().strip() or "duplikáty",
             get_include_videos=lambda: self.var_include_videos.get(),
             set_status=self._set_cleaner_status,
@@ -222,17 +225,49 @@ class FotoTridicApp(tk.Tk):
         parent = self.tab_settings
 
         # --- Karta 1: Složky ---
-        card_folders = ttk.LabelFrame(parent, text="  Složky  ", padding=(12, 8))
-        card_folders.pack(fill="x", padx=6, pady=(8, 6))
+        card_folders = ttk.LabelFrame(parent, text="  Složky (lze vybrat více zdrojových složek naráz)  ", padding=(12, 6))
+        card_folders.pack(fill="x", padx=6, pady=(6, 4))
         card_folders.columnconfigure(1, weight=1)
 
-        ttk.Label(card_folders, text="Zdrojová složka (odkud):", style="Card.TLabel").grid(
-            row=0, column=0, sticky="w", pady=4, padx=(0, 8)
+        ttk.Label(card_folders, textvariable=self.var_sources_label, style="Card.TLabel").grid(
+            row=0, column=0, sticky="nw", pady=4, padx=(0, 8)
         )
-        ttk.Entry(card_folders, textvariable=self.var_source).grid(row=0, column=1, sticky="ew", pady=4)
-        ttk.Button(card_folders, text="Vybrat…", command=self._browse_source).grid(
-            row=0, column=2, padx=(8, 0), pady=4
+
+        src_list_frame = tk.Frame(card_folders, bg="#FFFFFF", highlightbackground="#CBD5E1", highlightthickness=1)
+        src_list_frame.grid(row=0, column=1, sticky="ew", pady=2)
+        self.lst_sources = tk.Listbox(
+            src_list_frame,
+            height=3,
+            selectmode="extended",
+            bg="#F8FAFC",
+            fg="#0F172A",
+            font=("Segoe UI", 9),
+            bd=0,
+            highlightthickness=0,
+            activestyle="dotbox",
         )
+        src_sb = ttk.Scrollbar(src_list_frame, orient="vertical", command=self.lst_sources.yview)
+        self.lst_sources.configure(yscrollcommand=src_sb.set)
+        self.lst_sources.pack(side="left", fill="both", expand=True)
+        src_sb.pack(side="right", fill="y")
+        self.lst_sources.bind("<Delete>", lambda _e: self._remove_selected_sources())
+
+        src_btns = ttk.Frame(card_folders, style="Card.TFrame")
+        src_btns.grid(row=0, column=2, sticky="nw", padx=(8, 0), pady=2)
+        src_btns_top = ttk.Frame(src_btns, style="Card.TFrame")
+        src_btns_top.pack(fill="x", pady=(0, 3))
+        ttk.Button(src_btns_top, text="+ Přidat složku…", command=self._add_single_source).pack(
+            side="left", padx=(0, 4)
+        )
+        ttk.Button(src_btns_top, text="+ Více najednou…", command=self._add_multiple_subfolders_dialog).pack(
+            side="left"
+        )
+        src_btns_bot = ttk.Frame(src_btns, style="Card.TFrame")
+        src_btns_bot.pack(fill="x")
+        ttk.Button(src_btns_bot, text="Odebrat vybrané", command=self._remove_selected_sources).pack(
+            side="left", padx=(0, 4)
+        )
+        ttk.Button(src_btns_bot, text="Vyčistit", command=self._clear_sources).pack(side="left")
 
         ttk.Label(card_folders, text="Cílová složka (kam):", style="Card.TLabel").grid(
             row=1, column=0, sticky="w", pady=4, padx=(0, 8)
@@ -739,11 +774,151 @@ class FotoTridicApp(tk.Tk):
         ).grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=(1, 4))
 
     # ------------------------------------------------------------------ Interakce
-    def _browse_source(self) -> None:
-        chosen = filedialog.askdirectory(title="Vyber zdrojovou složku s fotkami")
+    def _refresh_sources_listbox(self) -> None:
+        self.lst_sources.delete(0, "end")
+        for path_str in self._source_folders:
+            self.lst_sources.insert("end", path_str)
+        self.var_sources_label.set(f"Zdrojové složky ({len(self._source_folders)}):")
+
+    def _append_source_folder(self, folder: str) -> bool:
+        norm = os.path.abspath(folder)
+        existing_lower = {os.path.abspath(p).lower() for p in self._source_folders if p}
+        if norm.lower() in existing_lower:
+            return False
+        self._source_folders.append(norm)
+        self._last_browse_dir = str(Path(norm).parent)
+        return True
+
+    def _add_single_source(self) -> None:
+        init_dir = self._last_browse_dir or (self._source_folders[-1] if self._source_folders else "")
+        chosen = filedialog.askdirectory(
+            title="Přidat zdrojovou složku s fotkami",
+            initialdir=init_dir or None,
+        )
         if chosen:
-            self.var_source.set(chosen)
+            self._append_source_folder(chosen)
+            self._refresh_sources_listbox()
             self._save_settings()
+
+    def _add_multiple_subfolders_dialog(self) -> None:
+        """Umožní zaškrtat libovolný počet složek uvnitř zvolené nadřazené složky naráz."""
+        init_dir = self._last_browse_dir or (self._source_folders[-1] if self._source_folders else "")
+        parent_dir = filedialog.askdirectory(
+            title="Vyber nadřazenou složku, ze které chceš označit více podsložek naráz",
+            initialdir=init_dir or None,
+        )
+        if not parent_dir:
+            return
+        parent_path = Path(parent_dir)
+        self._last_browse_dir = str(parent_path)
+        try:
+            subdirs = sorted([p for p in parent_path.iterdir() if p.is_dir()], key=lambda p: p.name.lower())
+        except OSError as exc:
+            messagebox.showerror("Chyba čtení složky", str(exc))
+            return
+
+        if not subdirs:
+            if messagebox.askyesno(
+                "Žádné podsložky",
+                f"Ve složce „{parent_path.name}“ nejsou žádné podsložky.\nChceš přidat přímo tuto složku?",
+            ):
+                self._append_source_folder(str(parent_path))
+                self._refresh_sources_listbox()
+                self._save_settings()
+            return
+
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Vybrat více složek z: {parent_path}")
+        dlg.geometry("540x460")
+        dlg.minsize(420, 320)
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.configure(bg="#F3F5F8")
+
+        tk.Label(
+            dlg,
+            text=f"Zaškrtni složky, které chceš přidat ({len(subdirs)} nalezeno):",
+            bg="#F3F5F8",
+            fg="#0F172A",
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+        ).pack(fill="x", padx=12, pady=(10, 6))
+
+        list_wrap = tk.Frame(dlg, bg="#FFFFFF", highlightbackground="#CBD5E1", highlightthickness=1)
+        list_wrap.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+
+        canvas = tk.Canvas(list_wrap, bg="#FFFFFF", highlightthickness=0)
+        sb = ttk.Scrollbar(list_wrap, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg="#FFFFFF")
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        vars_and_paths: List[tuple[tk.BooleanVar, Path]] = []
+        existing_lower = {os.path.abspath(p).lower() for p in self._source_folders if p}
+        for sd in subdirs:
+            already = os.path.abspath(str(sd)).lower() in existing_lower
+            v = tk.BooleanVar(value=already)
+            cb = tk.Checkbutton(
+                inner,
+                text=sd.name + ("  (již přidáno)" if already else ""),
+                variable=v,
+                bg="#FFFFFF",
+                fg="#0F172A",
+                activebackground="#FFFFFF",
+                font=("Segoe UI", 9),
+                anchor="w",
+            )
+            cb.pack(fill="x", padx=8, pady=1)
+            vars_and_paths.append((v, sd))
+
+        btn_bar = tk.Frame(dlg, bg="#F3F5F8")
+        btn_bar.pack(fill="x", padx=12, pady=(0, 10))
+
+        ttk.Button(
+            btn_bar,
+            text="Označit vše",
+            command=lambda: [v.set(True) for v, _ in vars_and_paths],
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            btn_bar,
+            text="Zrušit označení",
+            command=lambda: [v.set(False) for v, _ in vars_and_paths],
+        ).pack(side="left")
+
+        def _confirm() -> None:
+            added = 0
+            for v, p in vars_and_paths:
+                if v.get() and self._append_source_folder(str(p)):
+                    added += 1
+            self._refresh_sources_listbox()
+            if added:
+                self._save_settings()
+            dlg.destroy()
+
+        ttk.Button(btn_bar, text="Zrušit", command=dlg.destroy).pack(side="right")
+        ttk.Button(btn_bar, text="Přidat vybrané", style="Primary.TButton", command=_confirm).pack(
+            side="right", padx=(0, 6)
+        )
+
+    def _remove_selected_sources(self) -> None:
+        sel = list(self.lst_sources.curselection())
+        if not sel:
+            return
+        for idx in reversed(sel):
+            if 0 <= idx < len(self._source_folders):
+                self._source_folders.pop(idx)
+        self._refresh_sources_listbox()
+        self._save_settings()
+
+    def _clear_sources(self) -> None:
+        if not self._source_folders:
+            return
+        self._source_folders.clear()
+        self._refresh_sources_listbox()
+        self._save_settings()
 
     def _browse_dest(self) -> None:
         chosen = filedialog.askdirectory(title="Vyber cílovou složku pro roztříděné fotky")
@@ -780,10 +955,11 @@ class FotoTridicApp(tk.Tk):
         self._refresh_undo_button()
 
     def _build_config(self, date_from=None, date_to=None) -> SortConfig:
-        src = Path(self.var_source.get().strip() or ".")
+        srcs = [Path(p) for p in self._source_folders if p.strip()] or [Path(".")]
         dst = Path(self.var_dest.get().strip() or ".")
         return SortConfig(
-            source_dir=src,
+            source_dir=srcs[0],
+            source_dirs=srcs,
             dest_dir=dst,
             recursive=self.var_recursive.get(),
             include_videos=self.var_include_videos.get(),
@@ -818,10 +994,13 @@ class FotoTridicApp(tk.Tk):
         self.var_example_other.set(f"Cíl\\{other}" if not other.startswith("(") else other)
 
     def _validate_folders(self) -> Optional[SortConfig]:
-        src_str = self.var_source.get().strip()
+        valid_srcs = [p for p in self._source_folders if p.strip() and Path(p).is_dir()]
         dst_str = self.var_dest.get().strip()
-        if not src_str or not Path(src_str).is_dir():
-            messagebox.showwarning("Chybí zdrojová složka", "Vyber prosím existující zdrojovou složku s fotkami.")
+        if not valid_srcs:
+            messagebox.showwarning(
+                "Chybí zdrojové složky",
+                "Přidej prosím alespoň jednu existující zdrojovou složku pomocí „+ Přidat složku…“ nebo „+ Více najednou…“.",
+            )
             return None
         if not dst_str:
             messagebox.showwarning("Chybí cílová složka", "Vyber prosím cílovou složku, kam se fotky uloží.")
@@ -1149,10 +1328,7 @@ class FotoTridicApp(tk.Tk):
                 break
 
             typ_label, tag = self._format_kind(a)
-            try:
-                src_rel = str(a.source.relative_to(src_root))
-            except ValueError:
-                src_rel = str(a.source)
+            src_rel = format_source_rel(a.source, plan.config.source_dirs)
 
             if a.destination:
                 try:
@@ -1242,7 +1418,8 @@ class FotoTridicApp(tk.Tk):
     # ------------------------------------------------------------------ Ukládání nastavení
     def _save_settings(self) -> None:
         data = {
-            "source": self.var_source.get(),
+            "sources": list(self._source_folders),
+            "source": self._source_folders[0] if self._source_folders else "",
             "dest": self.var_dest.get(),
             "recursive": self.var_recursive.get(),
             "include_videos": self.var_include_videos.get(),
@@ -1279,7 +1456,12 @@ class FotoTridicApp(tk.Tk):
             data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         except Exception:
             return
-        self.var_source.set(data.get("source", ""))
+        saved_sources = data.get("sources")
+        if isinstance(saved_sources, list):
+            self._source_folders = [str(p) for p in saved_sources if p]
+        elif data.get("source"):
+            self._source_folders = [str(data["source"])]
+        self._refresh_sources_listbox()
         self.var_dest.set(data.get("dest", ""))
         self.var_recursive.set(bool(data.get("recursive", True)))
         self.var_include_videos.set(bool(data.get("include_videos", True)))

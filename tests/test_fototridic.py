@@ -651,6 +651,61 @@ class FotoTridicTests(unittest.TestCase):
         self.assertTrue((dst_st / "2024" / "IMG_001.jpg").exists())
         self.assertTrue((dst_st / "Svatba" / "IMG_050.jpg").exists())
 
+    def test_multiple_source_folders_dedup_albums_others_and_undo(self) -> None:
+        dir_svatba = self.tmp / "Svatba"
+        dir_chorvatsko = self.tmp / "Chorvatsko"
+        dir_zaloha = self.tmp / "Záloha_Mobil"
+        dir_svatba.mkdir()
+        dir_chorvatsko.mkdir()
+        dir_zaloha.mkdir()
+
+        _make_photo(dir_svatba / "IMG_10.jpg", pattern="stripes", dt_str="2024:06:15 14:00:00")
+        (dir_svatba / "pozvanka.pdf").write_bytes(b"%PDF pozvanka")
+
+        _make_photo(dir_chorvatsko / "IMG_20.jpg", pattern="diagonal", dt_str="2024:08:02 11:00:00")
+        (dir_chorvatsko / "ubytovani.pdf").write_bytes(b"%PDF ubytovani")
+
+        # Duplikát ze Svatby pohozený v jiné vybrané složce Záloha_Mobil + další běžná fotka
+        shutil.copy2(dir_svatba / "IMG_10.jpg", dir_zaloha / "IMG_10_dup.jpg")
+        _make_photo(dir_zaloha / "IMG_30.jpg", pattern="checker", dt_str="2024:09:01 09:00:00")
+
+        cfg = SortConfig(
+            source_dirs=[dir_svatba, dir_chorvatsko, dir_zaloha],
+            dest_dir=self.dst,
+            primary_mode="time",
+            time_format="Y",
+            album_mode="subfolder",
+            move_other_files=True,
+            operation="move",
+        )
+        plan = build_sort_plan(cfg)
+        self.assertEqual(plan.originals_count, 3)
+        self.assertEqual(plan.exact_dups_count, 1)
+        self.assertEqual(plan.others_count, 2)
+
+        res = execute_sort_plan(plan)
+        self.assertEqual(res.errors, [])
+
+        # Ověření výsledné struktury ze 3 složek naráz
+        self.assertTrue((self.dst / "2024" / "Svatba" / "IMG_10.jpg").exists())
+        self.assertTrue((self.dst / "2024" / "Svatba" / "duplikáty" / "IMG_10_dup.jpg").exists())
+        self.assertTrue((self.dst / "2024" / "Chorvatsko" / "IMG_20.jpg").exists())
+        self.assertTrue((self.dst / "2024" / "IMG_30.jpg").exists())
+        self.assertTrue((self.dst / "Ostatní_soubory" / "Svatba" / "pozvanka.pdf").exists())
+        self.assertTrue((self.dst / "Ostatní_soubory" / "Chorvatsko" / "ubytovani.pdf").exists())
+
+        # Undo vrátí vše zpět do všech 3 původních složek!
+        assert res.undo_journal_path is not None
+        reverted, errs = undo_last_run(res.undo_journal_path)
+        self.assertEqual(errs, [])
+        self.assertEqual(reverted, 6)
+        self.assertTrue((dir_svatba / "IMG_10.jpg").exists())
+        self.assertTrue((dir_svatba / "pozvanka.pdf").exists())
+        self.assertTrue((dir_chorvatsko / "IMG_20.jpg").exists())
+        self.assertTrue((dir_chorvatsko / "ubytovani.pdf").exists())
+        self.assertTrue((dir_zaloha / "IMG_10_dup.jpg").exists())
+        self.assertTrue((dir_zaloha / "IMG_30.jpg").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

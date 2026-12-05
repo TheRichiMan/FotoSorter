@@ -60,7 +60,11 @@ _GENERIC_FOLDER_NAMES = {
     "originaly",
     "bez polohy",
     "bez data",
+    "zdroj",
+    "vstup",
     # Anglicky / systémy / mobily / aplikace
+    "source",
+    "input",
     "dcim",
     "camera",
     "camera roll",
@@ -200,30 +204,40 @@ def is_generic_folder_name(folder_name: str) -> bool:
     if stripped in _GENERIC_FOLDER_NAMES:
         return True
 
-    # Čistě kalendářní složky s názvem měsíce: např. "05 - Květen", "Červenec 2024", "2024 Leden"
+    # Čistě kalendářní složky nebo složeniny výhradně z obecných slov (např. "Záloha_Mobil", "Fotky 2024", "05 - Květen")
     tokens = [t for t in norm_spaces.split(" ") if t]
-    if tokens and all(t.isdigit() or t in _MONTH_WORDS for t in tokens):
+    if tokens and all(t.isdigit() or t in _MONTH_WORDS or t in _GENERIC_FOLDER_NAMES for t in tokens):
         return True
 
     return False
 
 
-def extract_specific_album_name(file_path: Path, source_root: Path) -> Optional[str]:
-    """Vytáhne specifický název události/alba z nadřazených složek souboru (relativně ke source_root).
+def extract_specific_album_name(
+    file_path: Path,
+    source_root: Path,
+    include_root_name: bool = True,
+) -> Optional[str]:
+    """Vytáhne specifický název události/alba z nadřazených složek souboru.
 
-    Obecné složky (DCIM, Záloha, Mobil, 2024, 05 - Květen…) automaticky odfiltruje.
-    Pokud zbydou např. 2 smysluplné úrovně ('Chorvatsko' / 'Výlet lodí'), spojí je do 'Chorvatsko - Výlet lodí'.
+    Obecné složky (DCIM, Záloha, Mobil, Obrázky, 2024, 05 - Květen…) automaticky odfiltruje.
+    Pokud uživatel vybral přímo pojmenovanou složku události (např. D:\\Svatba), zachová i její název.
     """
     try:
         rel_parent = file_path.resolve().relative_to(source_root.resolve()).parent
     except ValueError:
         return None
 
-    if rel_parent == Path("."):
+    candidate_parts: List[str] = []
+    if include_root_name and source_root.name:
+        candidate_parts.append(source_root.name)
+    if rel_parent != Path("."):
+        candidate_parts.extend(rel_parent.parts)
+
+    if not candidate_parts:
         return None
 
     specific_parts: List[str] = []
-    for part in rel_parent.parts:
+    for part in candidate_parts:
         if not is_generic_folder_name(part):
             cleaned = sanitize_folder_name(part, "")
             if cleaned and (not specific_parts or specific_parts[-1].lower() != cleaned.lower()):
