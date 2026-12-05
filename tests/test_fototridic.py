@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 from src.albums import extract_specific_album_name, is_generic_folder_name
 from src.cleaner import (
@@ -47,6 +47,9 @@ def _make_photo(
     dt_str: str | None = None,
     gps: tuple[float, float] | None = None,
     quality: int = 92,
+    blur_radius: float = 0.0,
+    camera_make: str | None = None,
+    camera_model: str | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     img = Image.new("RGB", size, (30, 60, 120))
@@ -60,19 +63,29 @@ def _make_photo(
         draw.polygon([(0, 0), (w, 0), (0, h)], fill=(210, 50, 50))
         draw.rectangle([w // 2, h // 2, w - 10, h - 10], fill=(240, 240, 240))
     elif pattern == "checker":
-        step = max(1, w // 6)
+        step = max(1, w // 12)
         for y in range(0, h, step):
             for x in range(0, w, step):
                 if ((x // step) + (y // step)) % 2 == 0:
                     draw.rectangle([x, y, x + step, y + step], fill=(250, 250, 250))
 
+    if blur_radius > 0:
+        img = img.filter(ImageFilter.GaussianBlur(radius=blur_radius))
+
     exif = img.getexif()
+    has_exif = False
     if dt_str:
         exif[306] = dt_str
         exif[36867] = dt_str
+        has_exif = True
+    if camera_make:
+        exif[271] = camera_make
+        has_exif = True
+    if camera_model:
+        exif[272] = camera_model
+        has_exif = True
     if gps:
         lat, lon = gps
-        # Pillow Exif supports nested GPSInfo IFD dict directly via tag 0x8825
         gps_ifd = {
             1: "N" if lat >= 0 else "S",
             2: _deg_to_dms(lat),
@@ -80,8 +93,9 @@ def _make_photo(
             4: _deg_to_dms(lon),
         }
         exif[0x8825] = gps_ifd
+        has_exif = True
 
-    img.save(path, format="JPEG", quality=quality, exif=exif.tobytes() if (dt_str or gps) else b"")
+    img.save(path, format="JPEG", quality=quality, exif=exif.tobytes() if has_exif else b"")
 
 
 class FotoTridicTests(unittest.TestCase):
@@ -705,6 +719,94 @@ class FotoTridicTests(unittest.TestCase):
         self.assertTrue((dir_chorvatsko / "ubytovani.pdf").exists())
         self.assertTrue((dir_zaloha / "IMG_10_dup.jpg").exists())
         self.assertTrue((dir_zaloha / "IMG_30.jpg").exists())
+
+    def test_smart_features_events_bursts_screenshots_blur_corrupt_timeshift_backup(self) -> None:
+        # #6 Time Shift: Canon na Silvestra 23:30 (+1h jen pro Canon -> přeskočí do 2025!), iPhone zůstane 2024
+        _make_photo(
+            self.src / "canon_silvestr.jpg",
+            pattern="checker",
+            dt_str="2024:12:31 23:30:00",
+            camera_make="Canon",
+            camera_model="Canon EOS R6",
+        )
+        _make_photo(
+            self.src / "iphone_silvestr.jpg",
+            pattern="stripes",
+            dt_str="2024:12:31 23:30:00",
+            camera_make="Apple",
+            camera_model="iPhone 15",
+        )
+
+        # #3 Screenshot + WhatsApp chat
+        scr_img = Image.new("RGB", (1080, 2400), (20, 20, 20))
+        scr_img.save(self.src / "Screenshot_20240510-091500.png", format="PNG")
+        _make_photo(self.src / "IMG-20240510-WA0009.jpg", pattern="diagonal", dt_str=None)
+
+        # #4 Poškozený soubor + silně rozmazaná fotka
+        (self.src / "vadna.jpg").write_bytes(b"\xff\xd8\xff\xe0BROKEN_JPEG_DATA")
+        _make_photo(self.src / "rozmazana_kapsa.jpg", pattern="stripes", dt_str="2024:08:10 12:00:00", blur_radius=14.0)
+
+        # #1 Událost (4 fotky během hodiny) + sériové snímky (3 fotky během 2 sekund, prostřední nejostřejší!)
+        _make_photo(self.src / "vylet_1.jpg", pattern="checker", dt_str="2024:06:20 10:00:00", blur_radius=1.0)
+        _make_photo(self.src / "vylet_2_ostra.jpg", pattern="checker", dt_str="2024:06:20 10:00:01", blur_radius=0.0)
+        _make_photo(self.src / "vylet_3.jpg", pattern="checker", dt_str="2024:06:20 10:00:02", blur_radius=1.0)
+        _make_photo(self.src / "vylet_4.jpg", pattern="diagonal", dt_str="2024:06:20 10:30:00", blur_radius=0.0)
+
+        backup_dir = self.tmp / "zaloha_2_kopie"
+
+        cfg = SortConfig(
+            source_dir=self.src,
+            dest_dir=self.dst,
+            backup_dest_dir=backup_dir,
+            primary_mode="time",
+            time_format="Y",
+            duplicate_mode="exact",
+            time_shift_hours=1,
+            time_shift_filter="Canon",
+            separate_screenshots_chats=True,
+            detect_corrupt=True,
+            detect_blurry=True,
+            blur_threshold=45.0,
+            auto_cluster_events=True,
+            event_gap_hours=6.0,
+            event_min_photos=4,
+            separate_bursts=True,
+            burst_window_sec=2.0,
+            burst_min_photos=3,
+            operation="copy",
+        )
+        plan = build_sort_plan(cfg)
+        res = execute_sort_plan(plan)
+        self.assertEqual(res.errors, [])
+
+        # #6 Canon posunut do 2025, iPhone zůstal v 2024
+        self.assertTrue((self.dst / "2025" / "canon_silvestr.jpg").exists())
+        self.assertTrue((self.dst / "2024" / "iphone_silvestr.jpg").exists())
+
+        # #3 Screenshot a WhatsApp odděleny do vlastních složek
+        self.assertTrue((self.dst / "Screenshoty" / "2024" / "Screenshot_20240510-091500.png").exists())
+        self.assertTrue((self.dst / "Zprávy_a_chaty" / "2024" / "IMG-20240510-WA0009.jpg").exists())
+
+        # #4 Poškozený soubor v Poškozené, rozmazaná fotka v 2024\rozmazané
+        self.assertTrue((self.dst / "Poškozené" / "vadna.jpg").exists())
+        self.assertTrue((self.dst / "2024" / "rozmazané" / "rozmazana_kapsa.jpg").exists())
+
+        # #1 Událost 20.06.2024 seskupena a ze 3 sériových snímků zůstal v hlavní složce ten nejostřejší!
+        ev_dir = self.dst / "2024" / "Událost 20.06.2024"
+        self.assertTrue((ev_dir / "vylet_2_ostra.jpg").exists())
+        self.assertTrue((ev_dir / "vylet_4.jpg").exists())
+        self.assertTrue((ev_dir / "série" / "vylet_1.jpg").exists())
+        self.assertTrue((ev_dir / "série" / "vylet_3.jpg").exists())
+
+        # #5 Druhá záložní kopie na druhém místě existuje se stejnou strukturou!
+        self.assertTrue((backup_dir / "2025" / "canon_silvestr.jpg").exists())
+        self.assertTrue((backup_dir / "2024" / "Událost 20.06.2024" / "vylet_2_ostra.jpg").exists())
+
+        # Undo uklidí jak hlavní cíl, tak 2. záložní kopii!
+        assert res.undo_journal_path is not None
+        undo_last_run(res.undo_journal_path)
+        self.assertFalse((self.dst / "2025" / "canon_silvestr.jpg").exists())
+        self.assertFalse((backup_dir / "2025" / "canon_silvestr.jpg").exists())
 
 
 if __name__ == "__main__":

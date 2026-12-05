@@ -18,6 +18,13 @@ from .countries_cz import MONTHS_CZ
 from .duplicates import DuplicateIndex
 from .geocoder import OfflineGeocoder, OfflineLocation, sanitize_folder_name
 from .metadata import VIDEO_EXTENSIONS, MediaMetadata, extract_metadata, find_sidecars_for_media, is_supported_media
+from .smart_features import (
+    analyze_image_quality,
+    apply_time_shift,
+    classify_screenshot_or_chat,
+    cluster_events_by_time_gap,
+    detect_burst_extras,
+)
 
 ProgressCallback = Callable[[int, int, str], None]
 DetailProgressCallback = Callable[[str, int, int, str, str], None]
@@ -96,6 +103,27 @@ class SortConfig:
     scan_existing_dest: bool = True       # Zahrnout již existující fotky v cíli do kontroly duplikátů
     remove_empty_source_dirs: bool = False  # Po přesunu smazat prázdné zdrojové podsložky
 
+    # --- Chytré funkce (#1, #3, #4, #5, #6) ---
+    backup_dest_dir: Optional[Path] = None        # #5 Druhá záložní cílová složka (kopie na druhé místo naráz)
+    time_shift_hours: int = 0                     # #6 Posun času (hodiny, např. +1 nebo -1)
+    time_shift_minutes: int = 0                   # #6 Posun času (minuty)
+    time_shift_filter: str = ""                   # #6 Prázdné = vše, jinak jen daný foťák/prefix (např. "Canon")
+    separate_screenshots_chats: bool = False      # #3 Oddělit snímky obrazovky a obrázky z chatů
+    screenshots_folder_name: str = "Screenshoty"
+    chats_folder_name: str = "Zprávy_a_chaty"
+    detect_corrupt: bool = False                  # #4 Odložit poškozené/nečitelné obrázky do složky Poškozené
+    corrupt_folder_name: str = "Poškozené"
+    detect_blurry: bool = False                   # #4 Odložit rozmazané fotky do podsložky rozmazané
+    blur_threshold: float = 45.0                  # #4 Práh ostrosti (Laplacian variance)
+    blurry_folder_name: str = "rozmazané"
+    auto_cluster_events: bool = False             # #1 Seskupit události podle časových mezer
+    event_gap_hours: float = 6.0
+    event_min_photos: int = 5
+    separate_bursts: bool = False                 # #1 Oddělit sériové snímky (burst) do podsložky série
+    burst_window_sec: float = 2.0
+    burst_min_photos: int = 3
+    burst_folder_name: str = "série"
+
     def __post_init__(self) -> None:
         if self.source_dirs:
             unique: List[Path] = []
@@ -125,6 +153,17 @@ class PlannedAction:
     sidecars: List[Tuple[Path, Path]] = field(default_factory=list)
 
 
+_ACTIONABLE_KINDS = {
+    "original",
+    "duplicate_exact",
+    "duplicate_visual",
+    "other",
+    "blurry",
+    "corrupt",
+    "burst",
+}
+
+
 @dataclass
 class SortPlan:
     config: SortConfig
@@ -148,6 +187,18 @@ class SortPlan:
     @property
     def others_count(self) -> int:
         return sum(1 for a in self.actions if a.kind == "other")
+
+    @property
+    def blurry_count(self) -> int:
+        return sum(1 for a in self.actions if a.kind == "blurry")
+
+    @property
+    def corrupt_count(self) -> int:
+        return sum(1 for a in self.actions if a.kind == "corrupt")
+
+    @property
+    def burst_count(self) -> int:
+        return sum(1 for a in self.actions if a.kind == "burst")
 
     @property
     def others_bytes(self) -> int:
@@ -181,7 +232,7 @@ class SortPlan:
     def required_copy_bytes(self) -> int:
         total = 0
         for a in self.actions:
-            if a.kind in ("original", "duplicate_exact", "duplicate_visual", "other") and a.destination is not None:
+            if a.kind in _ACTIONABLE_KINDS and a.destination is not None:
                 total += a.file_size
                 for sc_src, _ in a.sidecars:
                     try:
@@ -252,7 +303,7 @@ def check_disk_space(plan: SortPlan) -> Tuple[bool, int, int]:
         dst_drive = probe.resolve().drive.lower()
         required = 0
         for a in plan.actions:
-            if a.kind in ("original", "duplicate_exact", "duplicate_visual", "other") and a.destination is not None:
+            if a.kind in _ACTIONABLE_KINDS and a.destination is not None:
                 try:
                     src_drive = a.source.resolve().drive.lower()
                 except OSError:
@@ -266,6 +317,21 @@ def check_disk_space(plan: SortPlan) -> Tuple[bool, int, int]:
                             pass
     else:
         required = plan.required_copy_bytes
+
+    # Kontrola volného místa i na záložním disku (pokud je zvolena 2. kopie)
+    if plan.config.backup_dest_dir is not None:
+        bprobe = plan.config.backup_dest_dir
+        while not bprobe.exists() and bprobe.parent != bprobe:
+            bprobe = bprobe.parent
+        try:
+            bfree = shutil.disk_usage(bprobe).free
+            b_req = plan.required_copy_bytes
+            if bprobe.resolve().drive.lower() == probe.resolve().drive.lower():
+                required += b_req
+            elif bfree < b_req + 50 * 1024 * 1024:
+                return False, b_req, bfree
+        except OSError:
+            pass
 
     if required == 0:
         return True, 0, free_bytes
@@ -310,6 +376,10 @@ class ExecutionResult:
     duplicates_done: int = 0
     others_done: int = 0
     sidecars_done: int = 0
+    backups_done: int = 0
+    blurry_done: int = 0
+    corrupt_done: int = 0
+    burst_done: int = 0
     skipped: int = 0
     errors: List[str] = field(default_factory=list)
     cancelled: bool = False
@@ -736,7 +806,56 @@ def build_sort_plan(
                 f"{format_source_rel(path, config.source_dirs)}  [{kind_lbl}]",
                 "Čtu datum pořízení a GPS souřadnice…",
             )
-        metas.append(extract_metadata(path, use_mtime_fallback=config.use_mtime_fallback))
+        meta_item = extract_metadata(path, use_mtime_fallback=config.use_mtime_fallback)
+        # #6 Volitelný posun času (Time Shift)
+        if config.time_shift_hours or config.time_shift_minutes:
+            shifted = apply_time_shift(
+                meta_item.capture_dt,
+                config.time_shift_hours,
+                config.time_shift_minutes,
+                config.time_shift_filter,
+                meta_item,
+            )
+            if shifted != meta_item.capture_dt:
+                meta_item.capture_dt = shifted
+                meta_item.date_source = f"{meta_item.date_source} (posun)"
+        metas.append(meta_item)
+
+    # #4 Volitelná kontrola poškozených souborů a výpočet ostrosti (pro rozmazané fotky i výběr nejlepší ze série)
+    corrupt_paths: Set[Path] = set()
+    sharpness_by_path: Dict[Path, float] = {}
+    need_quality = config.detect_corrupt or config.detect_blurry or config.separate_bursts
+    if need_quality:
+        compute_blur = config.detect_blurry or config.separate_bursts
+        for i, m in enumerate(metas, start=1):
+            if cancel_check and cancel_check():
+                plan.cancelled = True
+                return plan
+            if m.is_video:
+                continue
+            if detail_cb:
+                detail_cb(
+                    "Kontrola ostrosti a čitelnosti fotek",
+                    i,
+                    max(total_src, 1),
+                    format_source_rel(m.path, config.source_dirs),
+                    "Měřím ostrost hran a integritu obrázku…",
+                )
+            is_bad, score = analyze_image_quality(m.path, compute_blur=compute_blur)
+            if is_bad:
+                corrupt_paths.add(m.path)
+            elif score is not None:
+                sharpness_by_path[m.path] = score
+
+    # #3 Volitelné rozpoznání snímků obrazovky a obrázků z chatů
+    special_cat_by_path: Dict[Path, str] = {}
+    if config.separate_screenshots_chats:
+        for m in metas:
+            if m.path in corrupt_paths:
+                continue
+            cat = classify_screenshot_or_chat(m)
+            if cat:
+                special_cat_by_path[m.path] = cat
 
     # Předpočítáme specifické názvy původních složek (pokud je funkce zapnutá)
     album_by_path: Dict[Path, Optional[str]] = {}
@@ -749,12 +868,40 @@ def build_sort_plan(
                 include_root_name=True,
             )
 
-    # Seřadíme od nejkvalitnějších originálů (EXIF + GPS + rozlišení + velikost + je-li už v pojmenované složce)
+    # #1 Volitelné automatické seskupení událostí podle časových mezer (pro fotky bez pojmenované složky)
+    clustered_event_by_path: Dict[Path, str] = {}
+    if config.auto_cluster_events:
+        skip_for_events: Set[Path] = set(corrupt_paths) | set(special_cat_by_path.keys())
+        for p, alb in album_by_path.items():
+            if alb:
+                skip_for_events.add(p)
+        clustered_event_by_path = cluster_events_by_time_gap(
+            metas,
+            skip_paths=skip_for_events,
+            gap_hours=config.event_gap_hours,
+            min_photos=config.event_min_photos,
+        )
+
+    # #1 Volitelné oddělení sériových snímků (burst shots) — nejostřejší zůstane hlavní
+    burst_extra_paths: Set[Path] = set()
+    if config.separate_bursts:
+        burst_extra_paths = detect_burst_extras(
+            metas,
+            skip_paths=set(corrupt_paths) | set(special_cat_by_path.keys()),
+            window_seconds=config.burst_window_sec,
+            min_burst_size=config.burst_min_photos,
+            sharpness_by_path=sharpness_by_path,
+        )
+
+    # Seřadíme od nejkvalitnějších originálů (nepoškozené -> EXIF -> GPS -> ostrost/rozlišení -> v pojmenované složce)
     metas.sort(
         key=lambda m: (
-            0 if m.date_source in ("EXIF", "Video") else 1,
+            1 if m.path in corrupt_paths else 0,
+            1 if m.path in burst_extra_paths else 0,
+            0 if m.date_source.startswith(("EXIF", "Video")) else 1,
             0 if m.gps is not None else 1,
             -m.pixel_count,
+            -sharpness_by_path.get(m.path, 0.0),
             -m.file_size,
             0 if album_by_path.get(m.path) else 1,
             len(m.path.name),
@@ -784,6 +931,24 @@ def build_sort_plan(
                 format_source_rel(meta.path, config.source_dirs),
                 "Kontroluji otisk souboru a cílovou složku…",
             )
+
+        # #4 Poškozené soubory (odložíme bokem do složky Poškozené, neregistrujeme jako originál)
+        if config.detect_corrupt and meta.path in corrupt_paths:
+            corrupt_dir = config.dest_dir / sanitize_folder_name(config.corrupt_folder_name, "Poškozené")
+            dest_path = _reserve_unique_path(corrupt_dir, meta.path.name, reserved_paths)
+            plan.actions.append(
+                PlannedAction(
+                    source=meta.path,
+                    destination=dest_path,
+                    kind="corrupt",
+                    file_size=meta.file_size,
+                    date_source=meta.date_source,
+                    capture_dt=meta.capture_dt,
+                    location_label="",
+                    reason="Poškozený nebo nečitelný obrázek",
+                )
+            )
+            continue
 
         # Přeskočení nulových nebo příliš malých souborů (ikony, miniatury)
         if meta.file_size == 0 or (min_bytes > 0 and meta.file_size < min_bytes):
@@ -881,10 +1046,60 @@ def build_sort_plan(
             continue
 
         # Originál — určíme jeho cílovou složku a případně přejmenovaný název
+        special_cat = special_cat_by_path.get(meta.path)
         album_name = album_by_path.get(meta.path)
-        rel_parts = compute_relative_folder_parts(meta.capture_dt, location, config, album_name=album_name)
-        target_folder = config.dest_dir.joinpath(*rel_parts)
-        tag_for_file = album_name if config.album_mode == "filename_tag" else None
+        event_cluster = clustered_event_by_path.get(meta.path)
+
+        if special_cat == "screenshot":
+            scr_root = sanitize_folder_name(config.screenshots_folder_name, "Screenshoty")
+            rel_parts = (scr_root,) + format_time_parts(meta.capture_dt, config.time_format)
+            tag_for_file = None
+        elif special_cat == "chat":
+            chat_root = sanitize_folder_name(config.chats_folder_name, "Zprávy_a_chaty")
+            rel_parts = (chat_root,) + format_time_parts(meta.capture_dt, config.time_format)
+            tag_for_file = None
+        else:
+            effective_album = album_name or event_cluster
+            if album_name:
+                rel_parts = compute_relative_folder_parts(meta.capture_dt, location, config, album_name=album_name)
+                tag_for_file = album_name if config.album_mode == "filename_tag" else None
+            else:
+                rel_parts = compute_relative_folder_parts(meta.capture_dt, location, config, album_name=None)
+                if event_cluster:
+                    rel_parts = rel_parts + (sanitize_folder_name(event_cluster, "Událost"),)
+                tag_for_file = None
+
+        main_target_folder = config.dest_dir.joinpath(*rel_parts)
+        sharp_score = sharpness_by_path.get(meta.path)
+        is_blurry = (
+            config.detect_blurry
+            and not meta.is_video
+            and special_cat is None
+            and sharp_score is not None
+            and sharp_score < float(config.blur_threshold)
+        )
+        is_burst_extra = config.separate_bursts and (meta.path in burst_extra_paths)
+
+        if is_blurry:
+            target_folder = main_target_folder / sanitize_folder_name(config.blurry_folder_name, "rozmazané")
+            item_kind = "blurry"
+            base_reason = f"Rozmazaná fotka (ostrost {sharp_score:.0f})"
+        elif is_burst_extra:
+            target_folder = main_target_folder / sanitize_folder_name(config.burst_folder_name, "série")
+            item_kind = "burst"
+            base_reason = "Sériový snímek (vedlejší záběr)"
+        else:
+            target_folder = main_target_folder
+            item_kind = "original"
+            if special_cat == "screenshot":
+                base_reason = "Snímek obrazovky"
+            elif special_cat == "chat":
+                base_reason = "Obrázek/video z chatu"
+            elif event_cluster and not album_name:
+                base_reason = f"Originál ({event_cluster})"
+            else:
+                base_reason = "Originál"
+
         target_filename = format_target_filename(
             meta.path.name,
             meta.capture_dt,
@@ -902,7 +1117,7 @@ def build_sort_plan(
                     claimed_sidecars.add(str(sc.resolve()).lower())
             dup_index.register_original(
                 source_path=meta.path,
-                target_folder=target_folder,
+                target_folder=main_target_folder,
                 target_file=meta.path,
                 file_size=meta.file_size,
                 is_video=meta.is_video,
@@ -930,10 +1145,10 @@ def build_sort_plan(
             if config.pair_sidecars
             else []
         )
-        orig_reason = f"Originál (+{len(sc_list)} sidecar)" if sc_list else "Originál"
+        orig_reason = f"{base_reason} (+{len(sc_list)} sidecar)" if sc_list else base_reason
         dup_index.register_original(
             source_path=meta.path,
-            target_folder=target_folder,
+            target_folder=main_target_folder,
             target_file=dest_path,
             file_size=meta.file_size,
             is_video=meta.is_video,
@@ -945,7 +1160,7 @@ def build_sort_plan(
             PlannedAction(
                 source=meta.path,
                 destination=dest_path,
-                kind="original",
+                kind=item_kind,
                 file_size=meta.file_size,
                 date_source=meta.date_source,
                 capture_dt=meta.capture_dt,
@@ -1022,13 +1237,13 @@ def execute_sort_plan(
     """Provede naplánované kopírování nebo přesun a uloží žurnál pro funkci Zpět (Undo)."""
     result = ExecutionResult()
     config = plan.config
-    actionable = [
-        a
-        for a in plan.actions
-        if a.kind in ("original", "duplicate_exact", "duplicate_visual", "other") and a.destination
-    ]
+    actionable = [a for a in plan.actions if a.kind in _ACTIONABLE_KINDS and a.destination]
     total = len(actionable)
     undo_records: List[Dict[str, str]] = []
+    backup_files_created: List[str] = []
+    backup_root = config.backup_dest_dir.resolve() if config.backup_dest_dir else None
+    dest_root_res = config.dest_dir.resolve()
+
     phase_title = "Přesouvání souborů" if config.operation == "move" else "Kopírování souborů"
     verb = "Přesouvám" if config.operation == "move" else "Kopíruji"
     kind_names = {
@@ -1036,7 +1251,25 @@ def execute_sort_plan(
         "duplicate_exact": "Duplikát",
         "duplicate_visual": "Vizuální duplikát",
         "other": "Ostatní soubor",
+        "blurry": "Rozmazaná fotka",
+        "corrupt": "Poškozený soubor",
+        "burst": "Sériový snímek",
     }
+
+    def _copy_to_backup(final_dest_file: Path) -> None:
+        if backup_root is None:
+            return
+        try:
+            rel = final_dest_file.resolve().relative_to(dest_root_res)
+            b_target = backup_root / rel
+            if b_target.resolve() == final_dest_file.resolve():
+                return
+            b_target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(final_dest_file), str(b_target))
+            backup_files_created.append(str(b_target))
+            result.backups_done += 1
+        except Exception as b_exc:
+            result.errors.append(f"Záloha {final_dest_file.name}: {b_exc}")
 
     for i, act in enumerate(actionable, start=1):
         if cancel_check and cancel_check():
@@ -1050,12 +1283,13 @@ def execute_sort_plan(
             k_lbl = kind_names.get(act.kind, act.kind)
             src_rel = format_source_rel(act.source, config.source_dirs)
             dst_rel = _rel_display(act.destination, config.dest_dir)
+            b_note = "  (+ 2. kopie do zálohy)" if backup_root is not None else ""
             detail_cb(
                 phase_title,
                 i,
                 max(total, 1),
                 f"{src_rel}  [{k_lbl}]",
-                f"{verb} do  →  {dst_rel}",
+                f"{verb} do  →  {dst_rel}{b_note}",
             )
 
         try:
@@ -1071,8 +1305,16 @@ def execute_sort_plan(
                 result.originals_done += 1
             elif act.kind == "other":
                 result.others_done += 1
+            elif act.kind == "blurry":
+                result.blurry_done += 1
+            elif act.kind == "corrupt":
+                result.corrupt_done += 1
+            elif act.kind == "burst":
+                result.burst_done += 1
             else:
                 result.duplicates_done += 1
+
+            _copy_to_backup(act.destination)
 
             # Přesunout/zkopírovat i párové sidecar soubory (.xmp, .aae)
             for sc_src, sc_dst in act.sidecars:
@@ -1086,6 +1328,7 @@ def execute_sort_plan(
                         shutil.copy2(str(sc_src), str(sc_dst))
                     undo_records.append({"source": str(sc_src), "destination": str(sc_dst)})
                     result.sidecars_done += 1
+                    _copy_to_backup(sc_dst)
                 except Exception as sc_exc:
                     result.errors.append(f"{sc_src.name}: {sc_exc}")
         except Exception as exc:
@@ -1109,6 +1352,8 @@ def execute_sort_plan(
                 "source_dir": str(config.source_dir),
                 "source_dirs": [str(p) for p in config.source_dirs],
                 "dest_dir": str(config.dest_dir),
+                "backup_dest_dir": str(config.backup_dest_dir) if config.backup_dest_dir else "",
+                "backup_files": backup_files_created,
                 "records": undo_records,
             }
             journal_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1120,17 +1365,28 @@ def execute_sort_plan(
 
 
 def undo_last_run(journal_path: Path) -> Tuple[int, List[str]]:
-    """Vrátí poslední akci podle uloženého žurnálu."""
+    """Vrátí poslední akci podle uloženého žurnálu (včetně případné 2. záložní kopie)."""
     if not journal_path.exists():
         return 0, ["Žurnál poslední akce nebyl nalezen."]
 
     data = json.loads(journal_path.read_text(encoding="utf-8"))
     operation = data.get("operation", "copy")
     records = data.get("records", [])
+    backup_files = data.get("backup_files", [])
+    backup_dest_str = data.get("backup_dest_dir", "")
     dest_dir = Path(data.get("dest_dir", journal_path.parent))
 
     reverted = 0
     errors: List[str] = []
+
+    # Odstraníme 2. záložní kopie vytvořené při posledním běhu
+    for bf_str in reversed(backup_files):
+        bf = Path(bf_str)
+        try:
+            if bf.exists():
+                bf.unlink()
+        except Exception as exc:
+            errors.append(f"Záloha {bf.name}: {exc}")
 
     for rec in reversed(records):
         src = Path(rec["source"])
@@ -1155,6 +1411,8 @@ def undo_last_run(journal_path: Path) -> Tuple[int, List[str]]:
         pass
 
     _cleanup_empty_dirs(dest_dir, keep_root=True)
+    if backup_dest_str:
+        _cleanup_empty_dirs(Path(backup_dest_str), keep_root=True)
     return reverted, errors
 
 

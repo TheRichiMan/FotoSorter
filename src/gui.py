@@ -15,6 +15,7 @@ from typing import Dict, List, Optional
 
 from .cleaner import format_file_size
 from .cleaner_tab import DuplicateCleanerTab
+from .smart_tab import SmartFeaturesTab
 from .sorter import (
     ALBUM_MODE_LABELS,
     LOCATION_FORMAT_LABELS,
@@ -36,6 +37,7 @@ from .sorter import (
     preview_other_example,
     undo_last_run,
 )
+from .win_dnd import enable_windows_dropfiles
 
 APP_TITLE = "FotoTřídič — Třídění fotek, videí a duplikátů"
 
@@ -89,6 +91,7 @@ class FotoTridicApp(tk.Tk):
         self._build_ui()
         self._load_settings()
         self._on_options_changed()
+        self.after(150, lambda: enable_windows_dropfiles(self, self._on_files_dropped))
 
     # ------------------------------------------------------------------ Styl
     def _setup_styles(self) -> None:
@@ -124,6 +127,8 @@ class FotoTridicApp(tk.Tk):
         self._last_browse_dir: str = ""
         self.var_sources_label = tk.StringVar(value="Zdrojové složky (0):")
         self.var_dest = tk.StringVar()
+        self.var_backup_dest = tk.StringVar()
+        self.var_smart_summary = tk.StringVar(value="")
         self.var_recursive = tk.BooleanVar(value=True)
         self.var_include_videos = tk.BooleanVar(value=True)
         self.var_scan_existing = tk.BooleanVar(value=True)
@@ -197,11 +202,12 @@ class FotoTridicApp(tk.Tk):
         # 2) Spodní panel s tlačítky, progressbarem a živým detailem VŽDY ukotvený dole!
         self._build_bottom_bar()
 
-        # 3) Notebook se třemi záložkami uprostřed
+        # 3) Notebook se čtyřmi záložkami uprostřed
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True, padx=14, pady=(8, 6))
 
         self.tab_settings = ttk.Frame(self.notebook)
+        self.tab_smart = SmartFeaturesTab(self.notebook, on_change=self._on_options_changed)
         self.tab_preview = ttk.Frame(self.notebook)
         self.tab_cleaner = DuplicateCleanerTab(
             self.notebook,
@@ -211,9 +217,10 @@ class FotoTridicApp(tk.Tk):
             set_status=self._set_cleaner_status,
             set_progress=self._set_cleaner_progress,
         )
-        self.notebook.add(self.tab_settings, text="  1. Nastavení třídění  ")
-        self.notebook.add(self.tab_preview, text="  2. Průběh, náhled a výsledky  ")
-        self.notebook.add(self.tab_cleaner, text="  3. Promazat duplikáty  ")
+        self.notebook.add(self.tab_settings, text="  1. Základní nastavení  ")
+        self.notebook.add(self.tab_smart, text="  2. Chytré funkce  ")
+        self.notebook.add(self.tab_preview, text="  3. Průběh, náhled a výsledky  ")
+        self.notebook.add(self.tab_cleaner, text="  4. Promazat duplikáty  ")
 
         self._build_settings_tab()
         self._build_preview_tab()
@@ -225,8 +232,12 @@ class FotoTridicApp(tk.Tk):
         parent = self.tab_settings
 
         # --- Karta 1: Složky ---
-        card_folders = ttk.LabelFrame(parent, text="  Složky (lze vybrat více zdrojových složek naráz)  ", padding=(12, 6))
-        card_folders.pack(fill="x", padx=6, pady=(6, 4))
+        card_folders = ttk.LabelFrame(
+            parent,
+            text="  Složky (lze vybrat více složek naráz nebo je sem přetáhnout myší z Průzkumníka)  ",
+            padding=(12, 5),
+        )
+        card_folders.pack(fill="x", padx=6, pady=(4, 4))
         card_folders.columnconfigure(1, weight=1)
 
         ttk.Label(card_folders, textvariable=self.var_sources_label, style="Card.TLabel").grid(
@@ -270,15 +281,24 @@ class FotoTridicApp(tk.Tk):
         ttk.Button(src_btns_bot, text="Vyčistit", command=self._clear_sources).pack(side="left")
 
         ttk.Label(card_folders, text="Cílová složka (kam):", style="Card.TLabel").grid(
-            row=1, column=0, sticky="w", pady=4, padx=(0, 8)
+            row=1, column=0, sticky="w", pady=2, padx=(0, 8)
         )
-        ttk.Entry(card_folders, textvariable=self.var_dest).grid(row=1, column=1, sticky="ew", pady=4)
+        ttk.Entry(card_folders, textvariable=self.var_dest).grid(row=1, column=1, sticky="ew", pady=2)
         ttk.Button(card_folders, text="Vybrat…", command=self._browse_dest).grid(
-            row=1, column=2, padx=(8, 0), pady=4
+            row=1, column=2, sticky="w", padx=(8, 0), pady=2
         )
 
+        ttk.Label(card_folders, text="2. záložní cíl (volitelně):", style="Card.TLabel").grid(
+            row=2, column=0, sticky="w", pady=2, padx=(0, 8)
+        )
+        ttk.Entry(card_folders, textvariable=self.var_backup_dest).grid(row=2, column=1, sticky="ew", pady=2)
+        bkp_btns = ttk.Frame(card_folders, style="Card.TFrame")
+        bkp_btns.grid(row=2, column=2, sticky="w", padx=(8, 0), pady=2)
+        ttk.Button(bkp_btns, text="Vybrat…", command=self._browse_backup_dest).pack(side="left", padx=(0, 4))
+        ttk.Button(bkp_btns, text="✕", width=3, command=lambda: self.var_backup_dest.set("")).pack(side="left")
+
         opts_row = ttk.Frame(card_folders, style="Card.TFrame")
-        opts_row.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 2))
+        opts_row.grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 1))
         ttk.Checkbutton(opts_row, text="Procházet i podsložky", variable=self.var_recursive).pack(
             side="left", padx=(0, 14)
         )
@@ -297,7 +317,7 @@ class FotoTridicApp(tk.Tk):
         ).pack(side="left")
 
         opts_row2 = ttk.Frame(card_folders, style="Card.TFrame")
-        opts_row2.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(3, 2))
+        opts_row2.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(2, 1))
         ttk.Checkbutton(
             opts_row2,
             text="Porovnat duplikáty i s již existujícími fotkami v cíli",
@@ -590,6 +610,7 @@ class FotoTridicApp(tk.Tk):
             ("all", "Vše"),
             ("original", "Jen originály"),
             ("duplicates", "Jen duplikáty"),
+            ("quality", "Rozmazané / Série / Poškozené"),
             ("other", "Ostatní soubory"),
             ("skip", "Přeskočené / na místě"),
         ):
@@ -654,6 +675,9 @@ class FotoTridicApp(tk.Tk):
         self.tree.tag_configure("dup_exact", background="#FEF3C7")
         self.tree.tag_configure("dup_visual", background="#FFEDD5")
         self.tree.tag_configure("other", background="#EFF6FF", foreground="#1E3A8A")
+        self.tree.tag_configure("blurry", background="#FCE7F3", foreground="#831843")
+        self.tree.tag_configure("corrupt", background="#FEE2E2", foreground="#991B1B")
+        self.tree.tag_configure("burst", background="#F3E8FF", foreground="#581C87")
         self.tree.tag_configure("skip", background="#F1F5F9", foreground="#64748B")
 
         vsb = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
@@ -927,6 +951,25 @@ class FotoTridicApp(tk.Tk):
             self._refresh_undo_button()
             self._save_settings()
 
+    def _browse_backup_dest(self) -> None:
+        chosen = filedialog.askdirectory(title="Vyber 2. záložní cílovou složku (např. externí disk)")
+        if chosen:
+            self.var_backup_dest.set(chosen)
+            self._save_settings()
+
+    def _on_files_dropped(self, paths: List[Path]) -> None:
+        """Zpracuje složky/soubory přetažené myší z Průzkumníka Windows (Drag & Drop)."""
+        added = 0
+        for p in paths:
+            folder = p if p.is_dir() else p.parent
+            if folder.exists() and self._append_source_folder(str(folder)):
+                added += 1
+        if added:
+            self._refresh_sources_listbox()
+            self._save_settings()
+            self.var_phase.set(f"Přetaženo myší: přidáno {added} zdrojových složek")
+            self.var_current_dest.set(f"Celkem vybráno zdrojových složek: {len(self._source_folders)}")
+
     def _on_options_changed(self) -> None:
         mode = self.var_primary_mode.get()
         uses_time = mode in ("time", "time_location", "location_time") or (
@@ -957,6 +1000,10 @@ class FotoTridicApp(tk.Tk):
     def _build_config(self, date_from=None, date_to=None) -> SortConfig:
         srcs = [Path(p) for p in self._source_folders if p.strip()] or [Path(".")]
         dst = Path(self.var_dest.get().strip() or ".")
+        bkp_str = self.var_backup_dest.get().strip()
+        bkp_path = Path(bkp_str) if bkp_str else None
+        sm = self.tab_smart.to_dict()
+
         return SortConfig(
             source_dir=srcs[0],
             source_dirs=srcs,
@@ -983,6 +1030,25 @@ class FotoTridicApp(tk.Tk):
             other_folder_name=self.var_other_folder.get().strip() or "Ostatní_soubory",
             scan_existing_dest=self.var_scan_existing.get(),
             remove_empty_source_dirs=self.var_remove_empty.get(),
+            backup_dest_dir=bkp_path,
+            time_shift_hours=int(sm["shift_hours"]),  # type: ignore[arg-type]
+            time_shift_minutes=int(sm["shift_minutes"]),  # type: ignore[arg-type]
+            time_shift_filter=str(sm["shift_filter"]),
+            separate_screenshots_chats=bool(sm["separate_scr_chat"]),
+            screenshots_folder_name=str(sm["scr_folder"]),
+            chats_folder_name=str(sm["chat_folder"]),
+            detect_corrupt=bool(sm["detect_corrupt"]),
+            corrupt_folder_name=str(sm["corrupt_folder"]),
+            detect_blurry=bool(sm["detect_blurry"]),
+            blur_threshold=float(sm["blur_threshold"]),  # type: ignore[arg-type]
+            blurry_folder_name=str(sm["blurry_folder"]),
+            auto_cluster_events=bool(sm["auto_events"]),
+            event_gap_hours=float(sm["event_gap_hours"]),  # type: ignore[arg-type]
+            event_min_photos=int(sm["event_min_photos"]),  # type: ignore[arg-type]
+            separate_bursts=bool(sm["separate_bursts"]),
+            burst_window_sec=float(sm["burst_window_sec"]),  # type: ignore[arg-type]
+            burst_min_photos=int(sm["burst_min_photos"]),  # type: ignore[arg-type]
+            burst_folder_name=str(sm["burst_folder"]),
         )
 
     def _update_live_preview(self) -> None:
@@ -1238,8 +1304,16 @@ class FotoTridicApp(tk.Tk):
         )
         if res.others_done:
             msg += f"\n• Ostatní soubory (ve složce {plan.config.other_folder_name}): {res.others_done}"
+        if res.blurry_done:
+            msg += f"\n• Rozmazané fotky (ve složce {plan.config.blurry_folder_name}): {res.blurry_done}"
+        if res.burst_done:
+            msg += f"\n• Sériové snímky (ve složce {plan.config.burst_folder_name}): {res.burst_done}"
+        if res.corrupt_done:
+            msg += f"\n• Poškozené soubory (ve složce {plan.config.corrupt_folder_name}): {res.corrupt_done}"
         if res.sidecars_done:
             msg += f"\n• Párové sidecar soubory (.xmp/.aae): {res.sidecars_done}"
+        if res.backups_done:
+            msg += f"\n• Záložní 2. kopie vytvořených souborů: {res.backups_done}"
         if res.errors:
             msg += f"\n• Chyby: {len(res.errors)} (první: {res.errors[0]})"
 
@@ -1313,6 +1387,8 @@ class FotoTridicApp(tk.Tk):
                 continue
             if flt == "duplicates" and a.kind not in ("duplicate_exact", "duplicate_visual"):
                 continue
+            if flt == "quality" and a.kind not in ("blurry", "corrupt", "burst"):
+                continue
             if flt == "other" and a.kind != "other":
                 continue
             if flt == "skip" and a.kind not in ("skip", "in_place"):
@@ -1359,6 +1435,12 @@ class FotoTridicApp(tk.Tk):
             return "Vizuální dup.", "dup_visual"
         if a.kind == "other":
             return "Ostatní", "other"
+        if a.kind == "blurry":
+            return "Rozmazaná", "blurry"
+        if a.kind == "corrupt":
+            return "Poškozená", "corrupt"
+        if a.kind == "burst":
+            return "Série (burst)", "burst"
         if a.kind == "in_place":
             return "Na místě", "skip"
         return "Přeskočeno", "skip"
@@ -1421,6 +1503,8 @@ class FotoTridicApp(tk.Tk):
             "sources": list(self._source_folders),
             "source": self._source_folders[0] if self._source_folders else "",
             "dest": self.var_dest.get(),
+            "backup_dest": self.var_backup_dest.get(),
+            "smart": self.tab_smart.to_dict(),
             "recursive": self.var_recursive.get(),
             "include_videos": self.var_include_videos.get(),
             "scan_existing": self.var_scan_existing.get(),
@@ -1463,6 +1547,9 @@ class FotoTridicApp(tk.Tk):
             self._source_folders = [str(data["source"])]
         self._refresh_sources_listbox()
         self.var_dest.set(data.get("dest", ""))
+        self.var_backup_dest.set(data.get("backup_dest", ""))
+        if isinstance(data.get("smart"), dict):
+            self.tab_smart.from_dict(data["smart"])
         self.var_recursive.set(bool(data.get("recursive", True)))
         self.var_include_videos.set(bool(data.get("include_videos", True)))
         self.var_scan_existing.set(bool(data.get("scan_existing", True)))

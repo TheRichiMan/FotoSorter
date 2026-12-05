@@ -92,9 +92,13 @@ def find_sidecars_for_media(media_path: Path) -> list[Path]:
 EXIF_IFD_TAG = 0x8769
 GPS_IFD_TAG = 0x8825
 
+TAG_MAKE = 271
+TAG_MODEL = 272
+TAG_SOFTWARE = 305
 TAG_DATETIME = 306
 TAG_DATETIME_ORIGINAL = 36867
 TAG_DATETIME_DIGITIZED = 36868
+TAG_USER_COMMENT = 37510
 
 # Vzory datumu v názvech souborů (mobily, WhatsApp, snímky obrazovky, foťáky)
 _FILENAME_PATTERNS = [
@@ -131,10 +135,24 @@ class MediaMetadata:
     gps: Optional[Tuple[float, float]] = None
     width: int = 0
     height: int = 0
+    camera_make: str = ""
+    camera_model: str = ""
+    software: str = ""
+    user_comment: str = ""
 
     @property
     def pixel_count(self) -> int:
         return self.width * self.height
+
+    @property
+    def camera_label(self) -> str:
+        make = self.camera_make.strip()
+        model = self.camera_model.strip()
+        if make and model:
+            if model.lower().startswith(make.lower()):
+                return model
+            return f"{make} {model}"
+        return model or make
 
 
 def is_supported_media(path: Path, include_videos: bool = True) -> bool:
@@ -214,21 +232,43 @@ def _extract_gps_from_ifd(gps_ifd: dict) -> Optional[Tuple[float, float]]:
     return None
 
 
-def _extract_via_pillow(path: Path) -> Tuple[Optional[datetime], Optional[Tuple[float, float]], int, int]:
+def _clean_exif_str(val: Any) -> str:
+    if not val:
+        return ""
+    if isinstance(val, bytes):
+        # EXIF UserComment mívá 8bajtový prefix kódování (ASCII\0\0\0 nebo UNICODE\0)
+        if val.startswith(b"ASCII\x00\x00\x00"):
+            val = val[8:]
+        elif val.startswith(b"UNICODE\x00"):
+            return val[8:].decode("utf-16", errors="ignore").replace("\x00", "").strip()
+        val = val.decode("utf-8", errors="ignore")
+    return str(val).replace("\x00", "").strip()
+
+
+def _extract_via_pillow(
+    path: Path,
+) -> Tuple[Optional[datetime], Optional[Tuple[float, float]], int, int, str, str, str, str]:
     dt: Optional[datetime] = None
     gps: Optional[Tuple[float, float]] = None
     width, height = 0, 0
+    make, model, software, user_comment = "", "", "", ""
 
     try:
         with Image.open(path) as img:
             width, height = img.size
             exif = img.getexif()
             if exif:
+                make = _clean_exif_str(exif.get(TAG_MAKE))
+                model = _clean_exif_str(exif.get(TAG_MODEL))
+                software = _clean_exif_str(exif.get(TAG_SOFTWARE))
+
                 exif_ifd = {}
                 try:
                     exif_ifd = exif.get_ifd(EXIF_IFD_TAG) or {}
                 except Exception:
                     pass
+
+                user_comment = _clean_exif_str(exif_ifd.get(TAG_USER_COMMENT))
 
                 for candidate in (
                     exif_ifd.get(TAG_DATETIME_ORIGINAL),
@@ -254,7 +294,7 @@ def _extract_via_pillow(path: Path) -> Tuple[Optional[datetime], Optional[Tuple[
     except Exception:
         pass
 
-    return dt, gps, width, height
+    return dt, gps, width, height, make, model, software, user_comment
 
 
 def _parse_tiff_exif_raw(data: bytes) -> Tuple[Optional[datetime], Optional[Tuple[float, float]]]:
@@ -440,6 +480,7 @@ def extract_metadata(path: Path, use_mtime_fallback: bool = True) -> MediaMetada
     gps: Optional[Tuple[float, float]] = None
     date_source = "Bez data"
     width, height = 0, 0
+    make, model, software, user_comment = "", "", "", ""
 
     if is_video:
         if ext in (".mp4", ".mov", ".m4v", ".3gp"):
@@ -447,7 +488,7 @@ def extract_metadata(path: Path, use_mtime_fallback: bool = True) -> MediaMetada
             if dt:
                 date_source = "Video"
     else:
-        dt, gps, width, height = _extract_via_pillow(path)
+        dt, gps, width, height, make, model, software, user_comment = _extract_via_pillow(path)
         if dt:
             date_source = "EXIF"
         if dt is None or gps is None:
@@ -480,4 +521,8 @@ def extract_metadata(path: Path, use_mtime_fallback: bool = True) -> MediaMetada
         gps=gps,
         width=width,
         height=height,
+        camera_make=make,
+        camera_model=model,
+        software=software,
+        user_comment=user_comment,
     )

@@ -29,6 +29,12 @@ Pro běžné používání na jakémkoliv počítači **nepotřebuješ Python an
   * **Přesné duplikáty:** rychlá filtrace `velikost souboru → částečný hash (první a poslední 64 KB) → plný SHA-256` s nulovým rizikem falešné shody.
   * **Vizuálně shodné kopie (volitelně):** čistě matematický 64bitový rozdílový hash (`dHash` + Hammingova vzdálenost) odhalí zmenšené nebo překomprimované kopie a automaticky zachová nejkvalitnější soubor jako originál.
   * Nalezené duplikáty se ukládají přímo k příslušnému originálu do podsložky `duplikáty/` (včetně porovnání vůči již existující cílové složce).
+* **Chytré funkce (záložka 2. Chytré funkce)**
+  * **Automatické seskupování událostí a sériových snímků (Burst):** seskupí nepojmenované fotky podle časových mezer do událostí a u rychlých sekvencí snímků ponechá nejostřejší záběr jako hlavní a ostatní odloží do `série/`.
+  * **Oddělení snímků obrazovky a chatů:** automaticky rozpozná `Screenshots` a přeposlané soubory z aplikací `WhatsApp`, `Messenger`, `Telegram`, `Signal` či `Viber` do samostatných složek mimo běžné rodinné fotky.
+  * **Detekce rozmazaných a poškozených fotek:** měření ostrosti hran přes rozptyl 2D Laplaciánu (`numpy`) + kontrola integrity obrazových dat (poškozené soubory jdou do `Poškozené/`, silně rozmazané do `rozmazané/`).
+  * **Oprava posunutého času z foťáku (Time Shift):** posun času pořízení o hodiny/minuty (volitelně omezený jen na vybraný model fotoaparátu v EXIFu, např. `Canon`).
+  * **Výběr více složek naráz, Drag & Drop a dvojitá záloha (3-2-1):** přetažení složek myší přímo z Průzkumníka Windows (`WM_DROPFILES`), hromadné zaškrtávací okno podsložek a volitelný zápis 2. záložní kopie na externí disk v jednom průchodu.
 * **Párování sidecarů a oddělení ostatních souborů**
   * Automatické párování **sidecar souborů (`.xmp`, `.aae`)** z Lightroomu a iPhonu včetně synchronizovaného přejmenování podle data.
   * **Ostatní soubory mimo média** (`PDF`, `DOCX`, `XLSX`, `TXT`…) lze automaticky odložit do složky `Ostatní_soubory/` při plném zachování jejich původních nadřazených složek.
