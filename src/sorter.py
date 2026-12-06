@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -61,6 +62,105 @@ def _fast_copy_file(src_str: str, dst_str: str) -> None:
 def _norm_key(p: Path | str) -> str:
     """Rychlá normalizace cesty v paměti bez drahého otevírání handle přes Path.resolve()."""
     return os.path.normcase(os.path.abspath(str(p)))
+
+
+def format_duration_cz(seconds: float) -> str:
+    """Naformátuje časový úsek česky (např. '< 1 s', '14 s', '2 min 05 s', '1 h 12 min')."""
+    if seconds < 1.0:
+        return "< 1 s"
+    total_sec = int(round(seconds))
+    if total_sec < 60:
+        return f"{total_sec} s"
+    if total_sec < 3600:
+        m, s = divmod(total_sec, 60)
+        return f"{m} min {s:02d} s"
+    h, rem = divmod(total_sec, 3600)
+    m = rem // 60
+    return f"{h} h {m:02d} min"
+
+
+def format_elapsed_precise_cz(seconds: float) -> str:
+    """Naformátuje celkovou dobu trvání operace (u krátkých běhů s přesností na desetiny sekundy)."""
+    if seconds < 0.05:
+        return "< 0,1 s"
+    if seconds < 10.0:
+        return f"{seconds:.1f} s".replace(".", ",")
+    return format_duration_cz(seconds)
+
+
+class EtaEstimator:
+    """Plynulý výpočet odhadovaného zbývajícího času (ETA) a rychlosti zpracování bez skákání hodnot."""
+
+    def __init__(self, copy_weight_ratio: float = 0.0, start_ts: Optional[float] = None) -> None:
+        self.copy_weight_ratio = max(0.0, float(copy_weight_ratio))
+        self.job_start: float = time.monotonic() if start_ts is None else start_ts
+        self._phase: str = ""
+        self._phase_start: float = self.job_start
+        self._prev_ts: float = self.job_start
+        self._smoothed_eta: Optional[float] = None
+
+    def elapsed(self, now: Optional[float] = None) -> float:
+        ts = time.monotonic() if now is None else now
+        return max(0.0, ts - self.job_start)
+
+    def update(
+        self,
+        phase: str,
+        current: int,
+        total: int,
+        now: Optional[float] = None,
+    ) -> Tuple[int, str, str]:
+        """Vrátí (celkove_procento_0_100, text_zbyva_cca, text_rychlosti)."""
+        ts = time.monotonic() if now is None else now
+        tot = max(total, 1)
+        cur = max(0, min(current, tot))
+        is_transfer = phase.startswith(("Kopírování", "Přesouvání"))
+        is_planning = phase.startswith(("Přiřazování", "Zařazování"))
+
+        if phase != self._phase:
+            self._phase = phase
+            self._phase_start = self._prev_ts if cur >= 1 else ts
+            if is_transfer:
+                self._smoothed_eta = None
+        self._prev_ts = ts
+
+        if self.copy_weight_ratio <= 0.0:
+            overall_pct = int((cur / tot) * 100)
+        else:
+            a_share = 1.0 / (1.0 + self.copy_weight_ratio)
+            if is_transfer:
+                overall_pct = int((a_share + (cur / tot) * (1.0 - a_share)) * 100)
+            elif is_planning:
+                overall_pct = int((a_share * 0.92 + (cur / tot) * a_share * 0.08) * 100)
+            else:
+                overall_pct = int((cur / tot) * a_share * 0.92 * 100)
+        overall_pct = max(0, min(100, overall_pct))
+
+        phase_elapsed = max(0.0, ts - self._phase_start)
+        job_elapsed = max(0.0, ts - self.job_start)
+        if cur <= 0 or phase_elapsed < 0.12:
+            return overall_pct, "zbývá cca: počítám…", ""
+
+        rate = cur / phase_elapsed
+        rem_phase = max(0.0, (tot - cur) / rate)
+
+        if self.copy_weight_ratio > 0.0 and not is_transfer:
+            est_analysis_total = max(job_elapsed, tot / rate)
+            raw_eta = rem_phase + (est_analysis_total * self.copy_weight_ratio)
+        else:
+            raw_eta = rem_phase
+
+        if cur >= tot and (is_transfer or self.copy_weight_ratio <= 0.0):
+            eta_text = "zbývá < 1 s"
+        else:
+            if self._smoothed_eta is None:
+                self._smoothed_eta = raw_eta
+            else:
+                self._smoothed_eta = 0.35 * raw_eta + 0.65 * self._smoothed_eta
+            eta_text = f"zbývá cca {format_duration_cz(self._smoothed_eta)}"
+
+        speed_text = f"{rate:.0f} soub./s" if rate >= 10.0 else f"{rate:.1f} soub./s".replace(".", ",")
+        return overall_pct, eta_text, speed_text
 
 ProgressCallback = Callable[[int, int, str], None]
 DetailProgressCallback = Callable[[str, int, int, str, str], None]

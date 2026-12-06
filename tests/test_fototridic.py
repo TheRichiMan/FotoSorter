@@ -977,6 +977,41 @@ class FotoTridicTests(unittest.TestCase):
             else:
                 self.assertIsNone(matched)
 
+    def test_eta_estimator_and_czech_duration_format(self) -> None:
+        from src.sorter import EtaEstimator, format_duration_cz, format_elapsed_precise_cz
+
+        self.assertEqual(format_duration_cz(0.4), "< 1 s")
+        self.assertEqual(format_duration_cz(14.2), "14 s")
+        self.assertEqual(format_duration_cz(125.0), "2 min 05 s")
+        self.assertEqual(format_duration_cz(3725.0), "1 h 02 min")
+        self.assertEqual(format_elapsed_precise_cz(0.42), "0,4 s")
+
+        # 1) Běh bez kopírování (náhled nanečisto): 50 ze 100 souborů za 5 sekund -> zbývá cca 5 s (10 soub./s)
+        est_dry = EtaEstimator(copy_weight_ratio=0.0, start_ts=100.0)
+        pct0, eta0, spd0 = est_dry.update("Vícevláknová analýza", 1, 100, now=100.05)
+        self.assertIn("počítám", eta0)
+        self.assertEqual(spd0, "")
+
+        pct50, eta50, spd50 = est_dry.update("Vícevláknová analýza", 50, 100, now=105.0)
+        self.assertEqual(pct50, 50)
+        self.assertEqual(eta50, "zbývá cca 5 s")
+        self.assertEqual(spd50, "10 soub./s")
+
+        # 2) Ostrý běh s kopírováním: jednotný postup 0..100 % napříč analýzou i kopírováním
+        est_run = EtaEstimator(copy_weight_ratio=1.0, start_ts=200.0)
+        p_a, eta_a, _ = est_run.update("Vícevláknová analýza", 50, 100, now=205.0)
+        self.assertGreater(p_a, 20)
+        self.assertLess(p_a, 50)
+        # Zbývá 5 s analýzy + cca 10 s odhadovaného kopírování = cca 15 s
+        self.assertEqual(eta_a, "zbývá cca 15 s")
+
+        # Přechod do fáze Kopírování souborů -> přepočítá se podle reálné rychlosti disku
+        est_run.update("Vícevláknová analýza", 100, 100, now=210.0)
+        p_c, eta_c, spd_c = est_run.update("Kopírování souborů", 50, 100, now=212.0)
+        self.assertEqual(p_c, 75)
+        self.assertEqual(eta_c, "zbývá cca 2 s")
+        self.assertEqual(spd_c, "25 soub./s")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

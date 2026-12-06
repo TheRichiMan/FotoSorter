@@ -23,6 +23,7 @@ from .cleaner import (
     scan_duplicate_pairs,
 )
 from .metadata import extract_metadata
+from .sorter import EtaEstimator, format_elapsed_precise_cz
 
 
 class DuplicateCleanerTab(ttk.Frame):
@@ -363,6 +364,7 @@ class DuplicateCleanerTab(ttk.Frame):
         self.btn_scan.configure(state="disabled")
         self.btn_bulk_exact.configure(state="disabled")
         self._set_buttons_enabled(False)
+        self._scan_eta = EtaEstimator(copy_weight_ratio=0.0)
         self._set_progress(0)
         self._set_status("Hledám a páruji duplikáty...")
 
@@ -372,8 +374,9 @@ class DuplicateCleanerTab(ttk.Frame):
         inc_videos = self._get_include_videos()
 
         def _prog(cur: int, tot: int, msg: str) -> None:
-            pct = int((cur / max(tot, 1)) * 100)
-            self.after(0, lambda: (self._set_progress(pct), self._set_status(msg)))
+            pct, eta_str, speed_str = self._scan_eta.update("Hledání duplikátů", cur, tot)
+            extra = f"   •   {eta_str}" + (f" ({speed_str})" if speed_str else "")
+            self.after(0, lambda: (self._set_progress(pct, eta_str), self._set_status(f"{msg}{extra}")))
 
         def _worker() -> None:
             try:
@@ -399,7 +402,9 @@ class DuplicateCleanerTab(ttk.Frame):
         self._pairs = pairs
         self._current_idx = 0
         self._freed_bytes = 0
-        self._set_progress(100)
+        took = format_elapsed_precise_cz(self._scan_eta.elapsed()) if hasattr(self, "_scan_eta") else ""
+        took_lbl = f"hotovo za {took}" if took else ""
+        self._set_progress(100, took_lbl)
 
         if not pairs:
             self._show_empty_state(

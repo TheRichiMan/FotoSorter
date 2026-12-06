@@ -23,6 +23,7 @@ from .sorter import (
     RENAME_MODE_LABELS,
     TIME_FORMAT_LABELS,
     UNDO_FILENAME,
+    EtaEstimator,
     ExecutionResult,
     PlannedAction,
     SortConfig,
@@ -31,6 +32,8 @@ from .sorter import (
     check_disk_space,
     execute_sort_plan,
     export_plan_to_csv,
+    format_duration_cz,
+    format_elapsed_precise_cz,
     format_source_rel,
     parse_user_date,
     preview_example_paths,
@@ -1117,10 +1120,13 @@ class FotoTridicApp(tk.Tk):
         self.var_phase.set("Správa duplikátů")
         self.var_current_dest.set(msg)
 
-    def _set_cleaner_progress(self, pct: int) -> None:
+    def _set_cleaner_progress(self, pct: int, eta_label: str = "") -> None:
         val = max(0, min(100, pct))
         self.progress["value"] = val
-        self.var_pct_text.set(f"{val} %")
+        if eta_label:
+            self.var_pct_text.set(f"{val} %   •   {eta_label}")
+        else:
+            self.var_pct_text.set(f"{val} %")
 
     def _append_live_log(self, line: str) -> None:
         try:
@@ -1131,11 +1137,12 @@ class FotoTridicApp(tk.Tk):
         except Exception:
             pass
 
-    def _reset_live_progress(self, start_phase: str) -> None:
+    def _reset_live_progress(self, start_phase: str, copy_weight_ratio: float = 0.0) -> None:
         self._last_ui_tick = 0.0
+        self._eta_estimator = EtaEstimator(copy_weight_ratio=copy_weight_ratio)
         self.progress["value"] = 0
         self.var_phase.set(start_phase)
-        self.var_pct_text.set("0 %")
+        self.var_pct_text.set("0 %   •   zbývá cca: počítám…")
         self.var_current_item.set("Zahajuji…")
         self.var_current_dest.set("Čekej prosím…")
         try:
@@ -1145,8 +1152,6 @@ class FotoTridicApp(tk.Tk):
 
     def _update_progress_safe(self, current: int, total: int, message: str) -> None:
         def _apply() -> None:
-            pct = int((current / max(total, 1)) * 100)
-            self.progress["value"] = max(0, min(100, pct))
             self.var_status.set(message)
 
         self.after(0, _apply)
@@ -1166,10 +1171,17 @@ class FotoTridicApp(tk.Tk):
         self._last_ui_tick = now
 
         def _apply() -> None:
-            pct = max(0, min(100, int((current / max(total, 1)) * 100)))
+            est = getattr(self, "_eta_estimator", None)
+            if est is None:
+                est = EtaEstimator()
+                self._eta_estimator = est
+            pct, eta_str, speed_str = est.update(phase, current, total)
+            elapsed_sec = est.elapsed()
+            elapsed_lbl = f"   (běží {format_duration_cz(elapsed_sec)})" if elapsed_sec >= 1.0 else ""
+
             self.progress["value"] = pct
-            self.var_phase.set(phase)
-            self.var_pct_text.set(f"{pct} %   ({current} / {total})")
+            self.var_phase.set(f"{phase}   •   {speed_str}" if speed_str else phase)
+            self.var_pct_text.set(f"{pct} %   ({current} / {total})   •   {eta_str}{elapsed_lbl}")
             self.var_current_item.set(item_text)
             self.var_current_dest.set(action_text)
             if current > 0:
@@ -1222,13 +1234,16 @@ class FotoTridicApp(tk.Tk):
             return
 
         self.progress["value"] = 100
+        est = getattr(self, "_eta_estimator", None)
+        took_str = format_elapsed_precise_cz(est.elapsed()) if est is not None else ""
+        took_suffix = f"   •   hotovo za {took_str}" if took_str else ""
         total_dups = plan.exact_dups_count + plan.visual_dups_count
         summary = (
             f"Originály: {plan.originals_count}, duplikáty: {total_dups}, "
             f"ostatní: {plan.others_count}, přeskočeno: {plan.skipped_count} (zatím nic nepřesunuto)."
         )
         self.var_phase.set("Náhled nanečisto dokončen")
-        self.var_pct_text.set(f"100 %   ({plan.total_scanned} souborů)")
+        self.var_pct_text.set(f"100 %   ({plan.total_scanned} souborů){took_suffix}")
         self.var_current_item.set("Kontrola dokončena")
         self.var_current_dest.set(summary)
         self._append_live_log(f"✓ HOTOVO (náhled): {summary}")
@@ -1250,9 +1265,13 @@ class FotoTridicApp(tk.Tk):
             if not confirm:
                 return
 
+        copy_ratio = 0.2 if cfg.operation == "move" else 0.75
+        if cfg.backup_dest_dir is not None:
+            copy_ratio += 0.75
+
         self._cancel_event.clear()
         self._set_busy(True)
-        self._reset_live_progress("Příprava třídění…")
+        self._reset_live_progress("Příprava třídění…", copy_weight_ratio=copy_ratio)
         self.notebook.select(self.tab_preview)
 
         def _worker() -> None:
@@ -1303,7 +1322,12 @@ class FotoTridicApp(tk.Tk):
             return
 
         self.progress["value"] = 100
+        est = getattr(self, "_eta_estimator", None)
+        took_str = format_elapsed_precise_cz(est.elapsed()) if est is not None else ""
+        took_suffix = f"   •   hotovo za {took_str}" if took_str else ""
         verb = "přesunuto" if plan.config.operation == "move" else "zkopírováno"
+        self.var_phase.set("Třídění dokončeno")
+        self.var_pct_text.set(f"100 %   ({res.processed} zpracováno){took_suffix}")
         already_note = f" (z toho již v cíli: {plan.already_in_dest_count})" if plan.already_in_dest_count else ""
         msg = (
             f"Hotovo! Celkem {verb}: {res.processed} souborů\n"
