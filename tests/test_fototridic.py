@@ -280,6 +280,24 @@ class FotoTridicTests(unittest.TestCase):
         src2.mkdir()
         shutil.copy2(f1, src2 / "A_znovu.jpg")
 
+        # A) Výchozí režim slučování (skip_already_in_dest=True): fotka již v cíli existuje -> přeskočí se (nemnoží duplikáty!)
+        cfg3_merge = SortConfig(
+            source_dir=src2,
+            dest_dir=self.dst,
+            primary_mode="time",
+            time_format="Y",
+            operation="copy",
+            scan_existing_dest=True,
+            skip_already_in_dest=True,
+        )
+        plan3_merge = build_sort_plan(cfg3_merge)
+        self.assertEqual(plan3_merge.originals_count, 0)
+        self.assertEqual(plan3_merge.exact_dups_count, 0)
+        self.assertEqual(plan3_merge.already_in_dest_count, 1)
+        execute_sort_plan(plan3_merge)
+        self.assertFalse((self.dst / "2025" / "duplikáty" / "A_znovu.jpg").exists())
+
+        # B) Volitelný režim (skip_already_in_dest=False): uloží duplikát oproti cíli do podsložky duplikáty
         cfg3 = SortConfig(
             source_dir=src2,
             dest_dir=self.dst,
@@ -287,6 +305,7 @@ class FotoTridicTests(unittest.TestCase):
             time_format="Y",
             operation="copy",
             scan_existing_dest=True,
+            skip_already_in_dest=False,
         )
         plan3 = build_sort_plan(cfg3)
         self.assertEqual(plan3.originals_count, 0)
@@ -807,6 +826,156 @@ class FotoTridicTests(unittest.TestCase):
         undo_last_run(res.undo_journal_path)
         self.assertFalse((self.dst / "2025" / "canon_silvestr.jpg").exists())
         self.assertFalse((backup_dir / "2025" / "canon_silvestr.jpg").exists())
+
+    def test_seamless_incremental_merge_into_existing_archive(self) -> None:
+        # 1. BĚH: Uživatel už má vytříděný základ archivu (květen 2024 + Událost 20.06.2024 + PDF dokument)
+        batch1 = self.tmp / "mobil_kveten"
+        batch1.mkdir()
+        _make_photo(batch1 / "IMG_001.jpg", pattern="stripes", dt_str="2024:05:10 10:00:00")
+        (batch1 / "Smlouvy").mkdir()
+        (batch1 / "Smlouvy" / "smlouva1.pdf").write_bytes(b"%PDF-1.4 smlouva1")
+
+        # 4 fotky z výletu 20.06.2024 -> vytvoří složku Událost 20.06.2024
+        for idx in range(4):
+            _make_photo(
+                batch1 / f"vylet_0{idx + 1}.jpg",
+                pattern="checker" if idx % 2 == 0 else "diagonal",
+                dt_str=f"2024:06:20 10:{idx * 10:02d}:00",
+            )
+
+        cfg_base = SortConfig(
+            source_dir=batch1,
+            dest_dir=self.dst,
+            primary_mode="time",
+            time_format="Y/YM",
+            move_other_files=True,
+            auto_cluster_events=True,
+            event_gap_hours=6.0,
+            event_min_photos=4,
+            separate_bursts=True,
+            burst_window_sec=2.0,
+            burst_min_photos=3,
+            operation="copy",
+        )
+        res1 = execute_sort_plan(build_sort_plan(cfg_base))
+        self.assertEqual(res1.errors, [])
+        self.assertTrue((self.dst / "2024" / "2024-05" / "IMG_001.jpg").exists())
+        self.assertTrue((self.dst / "2024" / "2024-06" / "Událost 20.06.2024" / "vylet_01.jpg").exists())
+        self.assertTrue((self.dst / "Ostatní_soubory" / "Smlouvy" / "smlouva1.pdf").exists())
+
+        # 2. BĚH (MERGE ze stejné karty + nové fotky):
+        # - IMG_001.jpg a smlouva1.pdf na kartě stále zůstaly -> musí se čistě přeskočit!
+        # - Nová fotka z května se zařadí do již existující složky 2024\2024-05 (a kolize názvu IMG_001.jpg s JINÝM obsahem nepřepíše originál!)
+        # - 1 zapomenutá fotka z 20.06.2024 11:15 se automaticky sloučí do již existující složky Událost 20.06.2024!
+        # - 2 boční snímky série kolem již vytříděné vylet_01.jpg (10:00:00) půjdou rovnou do podsložky série!
+        # - Nová smlouva2.pdf se přidá do Ostatní_soubory\Smlouvy vedle smlouva1.pdf!
+        _make_photo(batch1 / "jina_kveten.jpg", size=(500, 400), pattern="diagonal", dt_str="2024:05:18 14:00:00")
+        other_cam = self.tmp / "druhy_fotak"
+        other_cam.mkdir()
+        # Stejný název IMG_001.jpg, ale úplně jiná fotka ze stejného měsíce -> uloží se jako IMG_001_1.jpg bez přepsání!
+        _make_photo(other_cam / "IMG_001.jpg", size=(640, 480), pattern="checker", dt_str="2024:05:20 16:00:00")
+        # 1 zapomenutá fotka ze stejné události 20.06.2024
+        _make_photo(other_cam / "zapomenuta_z_vyletu.jpg", size=(700, 500), pattern="stripes", dt_str="2024:06:20 11:15:00")
+        # 2 boční snímky ze stejné vteřiny kolem vylet_01.jpg (2024:06:20 10:00:00)
+        _make_photo(other_cam / "burst_a.jpg", size=(420, 310), pattern="stripes", dt_str="2024:06:20 10:00:01", blur_radius=2.0)
+        _make_photo(other_cam / "burst_b.jpg", size=(430, 320), pattern="diagonal", dt_str="2024:06:20 10:00:02", blur_radius=2.0)
+        (batch1 / "Smlouvy" / "smlouva2.pdf").write_bytes(b"%PDF-1.4 smlouva2")
+
+        cfg_merge = SortConfig(
+            source_dirs=[batch1, other_cam],
+            dest_dir=self.dst,
+            primary_mode="time",
+            time_format="Y/YM",
+            move_other_files=True,
+            auto_cluster_events=True,
+            event_gap_hours=6.0,
+            event_min_photos=4,
+            separate_bursts=True,
+            burst_window_sec=2.0,
+            burst_min_photos=3,
+            operation="copy",
+        )
+        plan_merge = build_sort_plan(cfg_merge)
+        # 5 starých fotek + 1 staré PDF přeskočeno jako již v cíli!
+        self.assertEqual(plan_merge.already_in_dest_count, 6)
+        res_merge = execute_sort_plan(plan_merge)
+        self.assertEqual(res_merge.errors, [])
+
+        # Ověření čistého sloučení (merge):
+        self.assertFalse((self.dst / "2024" / "2024-05" / "duplikáty").exists())
+        self.assertTrue((self.dst / "2024" / "2024-05" / "IMG_001.jpg").exists())
+        self.assertTrue((self.dst / "2024" / "2024-05" / "IMG_001_1.jpg").exists())
+        self.assertTrue((self.dst / "2024" / "2024-05" / "jina_kveten.jpg").exists())
+        ev_folder = self.dst / "2024" / "2024-06" / "Událost 20.06.2024"
+        self.assertTrue((ev_folder / "zapomenuta_z_vyletu.jpg").exists())
+        self.assertTrue((ev_folder / "série" / "burst_a.jpg").exists())
+        self.assertTrue((ev_folder / "série" / "burst_b.jpg").exists())
+
+        # Undo 2. běhu vrátí POUZE nově přidané soubory a původní vytříděný archiv zůstane 100% netknutý!
+        assert res_merge.undo_journal_path is not None
+        undo_last_run(res_merge.undo_journal_path)
+        self.assertTrue((self.dst / "2024" / "2024-05" / "IMG_001.jpg").exists())
+        self.assertFalse((self.dst / "2024" / "2024-05" / "jina_kveten.jpg").exists())
+        self.assertTrue((ev_folder / "vylet_01.jpg").exists())
+        self.assertFalse((ev_folder / "zapomenuta_z_vyletu.jpg").exists())
+
+        # 3. BĚH: Podsložka s novými fotkami ležící PŘÍMO UVNITŘ cílového archivu (např. D:\Fotky\Nové -> D:\Fotky)
+        inbox_inside_dest = self.dst / "Nové"
+        inbox_inside_dest.mkdir()
+        _make_photo(inbox_inside_dest / "cerstvy_unor.jpg", pattern="stripes", dt_str="2025:02:14 18:00:00")
+        cfg_inbox = SortConfig(
+            source_dir=inbox_inside_dest,
+            dest_dir=self.dst,
+            primary_mode="time",
+            time_format="Y/YM",
+            operation="move",
+            remove_empty_source_dirs=True,
+        )
+        plan_inbox = build_sort_plan(cfg_inbox)
+        self.assertEqual(plan_inbox.originals_count, 1)
+        res_inbox = execute_sort_plan(plan_inbox)
+        self.assertEqual(res_inbox.errors, [])
+        self.assertTrue((self.dst / "2025" / "2025-02" / "cerstvy_unor.jpg").exists())
+        self.assertFalse((inbox_inside_dest / "cerstvy_unor.jpg").exists())
+
+    def test_multi_index_dhash_equivalence(self) -> None:
+        import random
+        from src.duplicates import DuplicateIndex, hamming_distance
+
+        rng = random.Random(42)
+        idx = DuplicateIndex(check_visual=True, visual_threshold=6)
+        stored = []
+        for i in range(150):
+            h = rng.getrandbits(64)
+            p = Path(f"orig_{i}.jpg")
+            idx.register_original(p, Path("."), p, file_size=1000 + i, is_video=False, dhash=h)
+            stored.append((p, h))
+
+        for q_i in range(80):
+            if q_i % 2 == 0:
+                base_h = stored[q_i][1]
+                # Otočíme náhodně 0..8 bitů
+                flips = rng.sample(range(64), q_i % 9)
+                qh = base_h
+                for bit in flips:
+                    qh ^= 1 << bit
+            else:
+                qh = rng.getrandbits(64)
+
+            best_brute = min(hamming_distance(qh, h) for _, h in stored)
+            matched, mtype, _, _, _ = idx.find_match(
+                Path(f"q_{q_i}.jpg"),
+                file_size=999999 + q_i,
+                is_video=False,
+                precomputed_dhash=qh,
+            )
+            if best_brute <= 6:
+                self.assertIsNotNone(matched)
+                self.assertEqual(mtype, "visual")
+                assert matched is not None and matched.dhash is not None
+                self.assertEqual(hamming_distance(qh, matched.dhash), best_brute)
+            else:
+                self.assertIsNone(matched)
 
 
 if __name__ == "__main__":

@@ -132,6 +132,7 @@ class FotoTridicApp(tk.Tk):
         self.var_recursive = tk.BooleanVar(value=True)
         self.var_include_videos = tk.BooleanVar(value=True)
         self.var_scan_existing = tk.BooleanVar(value=True)
+        self.var_skip_already_in_dest = tk.BooleanVar(value=True)
 
         self.var_primary_mode = tk.StringVar(value="time")
         self.var_time_format_label = tk.StringVar(value=TIME_FORMAT_LABELS["Y/YM"])
@@ -533,7 +534,13 @@ class FotoTridicApp(tk.Tk):
             value="skip",
             variable=self.var_dup_action,
             command=self._on_options_changed,
-        ).pack(anchor="w", pady=(4, 0))
+        ).pack(anchor="w", pady=(4, 2))
+
+        ttk.Checkbutton(
+            card_dups,
+            text="Při dotřiďování přeskočit fotky, které už v cíli existují (nedávat znovu do duplikátů)",
+            variable=self.var_skip_already_in_dest,
+        ).pack(anchor="w", pady=(2, 0))
 
         # Karta 4: Operace (Kopírovat vs Přesunout)
         card_op = ttk.LabelFrame(bottom_cards, text="  Způsob provedení  ", padding=(12, 8))
@@ -1029,6 +1036,7 @@ class FotoTridicApp(tk.Tk):
             move_other_files=self.var_move_other.get(),
             other_folder_name=self.var_other_folder.get().strip() or "Ostatní_soubory",
             scan_existing_dest=self.var_scan_existing.get(),
+            skip_already_in_dest=self.var_skip_already_in_dest.get(),
             remove_empty_source_dirs=self.var_remove_empty.get(),
             backup_dest_dir=bkp_path,
             time_shift_hours=int(sm["shift_hours"]),  # type: ignore[arg-type]
@@ -1296,11 +1304,12 @@ class FotoTridicApp(tk.Tk):
 
         self.progress["value"] = 100
         verb = "přesunuto" if plan.config.operation == "move" else "zkopírováno"
+        already_note = f" (z toho již v cíli: {plan.already_in_dest_count})" if plan.already_in_dest_count else ""
         msg = (
             f"Hotovo! Celkem {verb}: {res.processed} souborů\n"
             f"• Originály: {res.originals_done}\n"
             f"• Duplikáty (ve složce {plan.config.duplicates_folder_name}): {res.duplicates_done}\n"
-            f"• Přeskočeno / již na místě: {res.skipped}"
+            f"• Přeskočeno / již na místě: {res.skipped}{already_note}"
         )
         if res.others_done:
             msg += f"\n• Ostatní soubory (ve složce {plan.config.other_folder_name}): {res.others_done}"
@@ -1508,6 +1517,7 @@ class FotoTridicApp(tk.Tk):
             "recursive": self.var_recursive.get(),
             "include_videos": self.var_include_videos.get(),
             "scan_existing": self.var_scan_existing.get(),
+            "skip_already_in_dest": self.var_skip_already_in_dest.get(),
             "primary_mode": self.var_primary_mode.get(),
             "time_format": self._time_label_to_key.get(self.var_time_format_label.get(), "Y/YM"),
             "location_format": self._loc_label_to_key.get(self.var_location_format_label.get(), "country/city"),
@@ -1553,6 +1563,7 @@ class FotoTridicApp(tk.Tk):
         self.var_recursive.set(bool(data.get("recursive", True)))
         self.var_include_videos.set(bool(data.get("include_videos", True)))
         self.var_scan_existing.set(bool(data.get("scan_existing", True)))
+        self.var_skip_already_in_dest.set(bool(data.get("skip_already_in_dest", True)))
         self.var_primary_mode.set(data.get("primary_mode", "time"))
 
         tf = data.get("time_format", "Y/YM")

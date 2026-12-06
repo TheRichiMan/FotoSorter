@@ -11,6 +11,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 import numpy as np
 from PIL import Image, ImageOps
 
+from .duplicates import dhash_from_gray_image
 from .metadata import MediaMetadata
 
 RASTER_IMAGE_EXTENSIONS = {
@@ -165,37 +166,57 @@ def classify_screenshot_or_chat(meta: MediaMetadata) -> Optional[str]:
 
 
 # ------------------------------------------------------------------ #4 Ostrost (Laplacian) a poškozené soubory
-def analyze_image_quality(
+def analyze_image_fast(
     path: Path,
     compute_blur: bool = True,
-) -> Tuple[bool, Optional[float]]:
-    """Zkontroluje, zda je rastrový obrázek poškozený, a spočítá skóre ostrosti (rozptyl Laplaciánu).
+    compute_visual_hash: bool = False,
+) -> Tuple[bool, Optional[float], Optional[int]]:
+    """Jednoprůchodová rychlá analýza: při jediném otevření a DCT dekódování
+    zkontroluje čitelnost, spočítá ostrost (Laplacián) i 64bitový dHash.
 
-    Vrací: (je_poskozeny, skore_ostrosti)
-    Čím nižší skóre ostrosti (např. < 45), tím je fotka rozmazanější.
+    Vrací: (je_poskozeny, skore_ostrosti, dhash)
     """
     ext = path.suffix.lower()
     if ext not in RASTER_IMAGE_EXTENSIONS:
-        return False, None
+        return False, None, None
 
     try:
         with Image.open(path) as img:
+            exif = img.getexif()
+            orientation = exif.get(274, 1) if exif else 1
+            if img.format == "JPEG":
+                # libjpeg dekóduje přímo jen 1/8 DCT bloky v šedotónu -> až 10× rychlejší u velkých MPx fotek!
+                try:
+                    target_sz = (512, 512) if compute_blur else (64, 64)
+                    img.draft("L", target_sz)
+                except Exception:
+                    pass
             img.load()  # Odhalí neúplné / poškozené JPEG/PNG bloky
+            if not compute_blur and not compute_visual_hash:
+                return False, None, None
+
+            if orientation and orientation != 1:
+                img = ImageOps.exif_transpose(img)
+            gray = img if img.mode == "L" else img.convert("L")
+
+            dh: Optional[int] = None
+            if compute_visual_hash:
+                dh = dhash_from_gray_image(gray)
+
             if not compute_blur:
-                return False, None
-            gray = ImageOps.exif_transpose(img).convert("L")
+                return False, None, dh
+
             w, h = gray.size
             if w < 8 or h < 8:
-                return False, None
+                return False, None, dh
             max_side = max(w, h)
             if max_side > 512:
                 scale = 512.0 / max_side
                 gray = gray.resize((max(8, int(w * scale)), max(8, int(h * scale))), Image.Resampling.BILINEAR)
             arr = np.asarray(gray, dtype=np.float32)
     except Exception:
-        return True, None
+        return True, None, None
 
-    # Diskrétní 2D Laplacián: [[0, 1, 0], [1, -4, 1], [0, 1, 0]]
     lap = (
         -4.0 * arr[1:-1, 1:-1]
         + arr[:-2, 1:-1]
@@ -204,7 +225,16 @@ def analyze_image_quality(
         + arr[1:-1, 2:]
     )
     score = float(np.var(lap))
-    return False, score
+    return False, score, dh
+
+
+def analyze_image_quality(
+    path: Path,
+    compute_blur: bool = True,
+) -> Tuple[bool, Optional[float]]:
+    """Zkontroluje, zda je rastrový obrázek poškozený, a spočítá skóre ostrosti (rozptyl Laplaciánu)."""
+    is_bad, score, _ = analyze_image_fast(path, compute_blur=compute_blur, compute_visual_hash=False)
+    return is_bad, score
 
 
 # ------------------------------------------------------------------ #1 Události podle časových mezer & Sériové snímky

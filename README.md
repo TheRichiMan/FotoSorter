@@ -27,8 +27,10 @@ Pro běžné používání na jakémkoliv počítači **nepotřebuješ Python an
   * Záložní extrakce data z názvů souborů (mobily, snímky obrazovky i WhatsApp `IMG-YYYYMMDD-WA...`) a volitelný filtr období (`Od – Do`).
 * **Dvoustupňová detekce duplikátů (inspirováno nástrojem Czkawka)**
   * **Přesné duplikáty:** rychlá filtrace `velikost souboru → částečný hash (první a poslední 64 KB) → plný SHA-256` s nulovým rizikem falešné shody.
-  * **Vizuálně shodné kopie (volitelně):** čistě matematický 64bitový rozdílový hash (`dHash` + Hammingova vzdálenost) odhalí zmenšené nebo překomprimované kopie a automaticky zachová nejkvalitnější soubor jako originál.
-  * Nalezené duplikáty se ukládají přímo k příslušnému originálu do podsložky `duplikáty/` (včetně porovnání vůči již existující cílové složce).
+  * **Vizuálně shodné kopie (volitelně):** čistě matematický 64bitový rozdílový hash (`dHash` + Hammingova vzdálenost) s víceindexovým `O(1)` vyhledáváním (Multi-Index Hashing podle Dirichletova principu) odhalí zmenšené nebo překomprimované kopie a automaticky zachová nejkvalitnější soubor jako originál.
+  * **Plynulé dotřiďování do již vytříděného archivu (Incremental Merge):** při přidávání nových fotek do již roztříděné cílové složky se nové snímky plynule zařadí do existujících ročních/měsíčních/událostních složek, zatímco dříve vytříděné fotky (např. při opakovaném připojení stejné SD karty nebo telefonu) se automaticky přeskočí bez vytváření zbytečných kopií v `duplikáty/`.
+* **Vysoká rychlost zpracování**
+  * Vícevláknová jednoprůchodová analýza (`ThreadPoolExecutor`), přímé podvzorkování JPEG DCT bloků (`libjpeg draft`), rychlý průchod adresářů přes `os.scandir` s O(1) mezipamětí sidecarů, odložené načítání geokodéru a jaderné kopírování přes Win32 `CopyFileW`.
 * **Chytré funkce (záložka 2. Chytré funkce)**
   * **Automatické seskupování událostí a sériových snímků (Burst):** seskupí nepojmenované fotky podle časových mezer do událostí a u rychlých sekvencí snímků ponechá nejostřejší záběr jako hlavní a ostatní odloží do `série/`.
   * **Oddělení snímků obrazovky a chatů:** automaticky rozpozná `Screenshots` a přeposlané soubory z aplikací `WhatsApp`, `Messenger`, `Telegram`, `Signal` či `Viber` do samostatných složek mimo běžné rodinné fotky.
@@ -51,14 +53,17 @@ Pro běžné používání na jakémkoliv počítači **nepotřebuješ Python an
 FotoSorter/
 ├── main.py                  # Vstupní bod aplikace + --self-test režim
 ├── src/
-│   ├── gui.py               # Hlavní 3-záložkové Tkinter/ttk rozhraní s živým průběhem
+│   ├── gui.py               # Hlavní 4-záložkové Tkinter/ttk rozhraní s živým průběhem
+│   ├── smart_tab.py         # Záložka chytrých funkcí (události, série, ostrost, posun času)
 │   ├── cleaner_tab.py       # Záložka bočního porovnání a čištění duplikátů
-│   ├── sorter.py            # Plánovač třídění, dry-run, exekuce, kontrola disku a Undo
+│   ├── sorter.py            # Vícevláknový plánovač třídění, merge, dry-run, Win32 copy a Undo
+│   ├── smart_features.py    # Jednoprůchodová analýza obrazu (DCT, Laplacián, dHash), události a série
 │   ├── metadata.py          # EXIF, HEIC, binární TIFF/RAW a MP4/MOV parser metadat
-│   ├── duplicates.py        # Dvoustupňový SHA-256 index + 64bit dHash
-│   ├── geocoder.py          # Reverzní geokodér s paměťovou keší
+│   ├── duplicates.py        # Dvoustupňový SHA-256 index + O(1) Multi-Index 64bit dHash
+│   ├── geocoder.py          # Odloženě načítaný reverzní geokodér s paměťovou keší
 │   ├── albums.py            # Pravidlová detekce specifických vs. technických složek
-│   ├── cleaner.py           # Párování duplikátů a integrace s Košem Windows (Win32)
+│   ├── cleaner.py           # Vícevláknové párování duplikátů a Koš Windows (Win32)
+│   ├── win_dnd.py           # Nativní 64bit Win32 Drag & Drop složek (WM_DROPFILES)
 │   └── countries_cz.py      # Lokalizační tabulky ISO-3166 zemí a měsíců
 ├── tests/
 │   └── test_fototridic.py   # Automatizované end-to-end a jednotkové testy

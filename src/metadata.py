@@ -69,24 +69,23 @@ def find_sidecars_for_media(media_path: Path) -> list[Path]:
     - celý název + přípona: IMG_1234.CR2 -> IMG_1234.CR2.xmp
     """
     parent = media_path.parent
-    if not parent.exists():
-        return []
     stem_lower = media_path.stem.lower()
     name_lower = media_path.name.lower()
     found: list[Path] = []
     try:
-        for entry in parent.iterdir():
-            if not entry.is_file():
-                continue
-            ext_lower = entry.suffix.lower()
-            if ext_lower not in SIDECAR_EXTENSIONS:
-                continue
-            e_stem = entry.stem.lower()
-            if e_stem == stem_lower or e_stem == name_lower:
-                found.append(entry)
+        with os.scandir(parent) as it:
+            for entry in it:
+                ename_lower = entry.name.lower()
+                dot = ename_lower.rfind(".")
+                if dot <= 0 or ename_lower[dot:] not in SIDECAR_EXTENSIONS:
+                    continue
+                e_stem = ename_lower[:dot]
+                if (e_stem == stem_lower or e_stem == name_lower) and entry.is_file():
+                    found.append(Path(entry.path))
     except OSError:
         pass
-    found.sort(key=lambda p: p.name.lower())
+    if len(found) > 1:
+        found.sort(key=lambda p: p.name.lower())
     return found
 
 EXIF_IFD_TAG = 0x8769
@@ -465,11 +464,15 @@ def parse_date_from_filename(filename: str) -> Optional[datetime]:
     return None
 
 
-def extract_metadata(path: Path, use_mtime_fallback: bool = True) -> MediaMetadata:
+def extract_metadata(
+    path: Path,
+    use_mtime_fallback: bool = True,
+    known_stat: Optional[os.stat_result] = None,
+) -> MediaMetadata:
     ext = path.suffix.lower()
     is_video = ext in VIDEO_EXTENSIONS
     try:
-        stat = path.stat()
+        stat = known_stat if known_stat is not None else path.stat()
         file_size = stat.st_size
         mtime = stat.st_mtime
     except OSError:
@@ -491,7 +494,8 @@ def extract_metadata(path: Path, use_mtime_fallback: bool = True) -> MediaMetada
         dt, gps, width, height, make, model, software, user_comment = _extract_via_pillow(path)
         if dt:
             date_source = "EXIF"
-        if dt is None or gps is None:
+        # Záložní binární parser TIFF/EXIF spouštíme jen u RAW formátů, které Pillow neotevřel (width == 0)
+        if width == 0 and (dt is None or gps is None):
             raw_dt, raw_gps = _extract_raw_photo_fallback(path)
             if dt is None and raw_dt is not None:
                 dt = raw_dt

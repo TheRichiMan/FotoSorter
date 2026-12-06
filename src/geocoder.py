@@ -4,11 +4,21 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
-
-import reverse_geocode
+from typing import Any, Dict, Optional, Tuple
 
 from .countries_cz import country_name_cz
+
+_rg_module: Any = None
+
+
+def _get_rg():
+    """Odložený import reverse_geocode až při prvním skutečném dotazu na GPS (okamžitý start aplikace)."""
+    global _rg_module
+    if _rg_module is None:
+        import reverse_geocode as rg
+
+        _rg_module = rg
+    return _rg_module
 
 _INVALID_WIN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED_WIN_NAMES = {
@@ -76,7 +86,7 @@ class OfflineGeocoder:
             return self._cache[key]
 
         try:
-            res = reverse_geocode.get((lat, lon))
+            res = _get_rg().get((lat, lon))
             code = res.get("country_code", "")
             country = country_name_cz(code, res.get("country", ""))
             city = res.get("city") or res.get("county") or "Neznámé_město"

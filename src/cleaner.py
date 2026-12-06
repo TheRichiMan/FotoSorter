@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
 import os
 import shutil
@@ -12,9 +13,11 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from PIL import Image, ImageOps
 
-from .duplicates import DuplicateIndex, compute_dhash, compute_full_sha256, hamming_distance
+from .duplicates import DuplicateIndex, compute_dhash, compute_full_sha256, compute_partial_hash, hamming_distance
 from .geocoder import OfflineGeocoder, sanitize_folder_name
-from .metadata import MediaMetadata, extract_metadata, find_sidecars_for_media, is_supported_media
+from .metadata import PHOTO_EXTENSIONS, VIDEO_EXTENSIONS, MediaMetadata, extract_metadata, find_sidecars_for_media, is_supported_media
+
+_CLEANER_WORKERS = min(12, max(4, (os.cpu_count() or 4) * 2))
 
 ProgressCallback = Callable[[int, int, str], None]
 CancelCheck = Callable[[], bool]
@@ -294,22 +297,79 @@ def _scan_all_folder_mode(
     progress_cb: Optional[ProgressCallback],
     cancel_check: Optional[CancelCheck],
 ) -> List[DuplicatePair]:
-    """Vyhledá duplikáty napříč celou vybranou složkou (i bez podsložky duplikáty)."""
-    files: List[Path] = []
-    for dirpath, _, filenames in os.walk(root_dir):
-        for fn in filenames:
-            p = Path(dirpath) / fn
-            if is_supported_media(p, include_videos):
-                files.append(p)
+    """Vyhledá duplikáty napříč celou vybranou složkou (vícevláknově přes os.scandir + O(1) dHash)."""
+    entries_list: List[Tuple[Path, Optional[os.stat_result]]] = []
 
-    total = len(files)
+    def _walk_fast(cur_dir: str) -> None:
+        try:
+            with os.scandir(cur_dir) as it:
+                items = sorted(it, key=lambda e: e.name.lower())
+        except OSError:
+            return
+        subdirs: List[str] = []
+        for entry in items:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    subdirs.append(entry.path)
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            nl = entry.name.lower()
+            dot = nl.rfind(".")
+            ext = nl[dot:] if dot >= 0 else ""
+            if (ext in PHOTO_EXTENSIONS) or (include_videos and ext in VIDEO_EXTENSIONS):
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    st = None
+                entries_list.append((Path(entry.path), st))
+        for sd in subdirs:
+            _walk_fast(sd)
+
+    _walk_fast(str(root_dir))
+    total = len(entries_list)
+    if total == 0:
+        return []
+
+    size_counts: Dict[int, int] = {}
+    for _, st in entries_list:
+        if st is not None and st.st_size > 0:
+            size_counts[st.st_size] = size_counts.get(st.st_size, 0) + 1
+
     metas: List[MediaMetadata] = []
-    for i, p in enumerate(files, start=1):
-        if cancel_check and cancel_check():
-            return []
-        if progress_cb and (i == 1 or i % 15 == 0 or i == total):
-            progress_cb(i, max(total, 1), f"Čtu metadata ({i}/{total}): {p.name}")
-        metas.append(extract_metadata(p, use_mtime_fallback=True))
+    dhash_by_path: Dict[Path, int] = {}
+    partial_by_path: Dict[Path, str] = {}
+
+    def _worker(ent: Tuple[Path, Optional[os.stat_result]]):
+        p, st = ent
+        m = extract_metadata(p, use_mtime_fallback=True, known_stat=st)
+        dh_v = compute_dhash(p) if (check_visual and not m.is_video) else None
+        ph_v: Optional[str] = None
+        if m.file_size > 0 and size_counts.get(m.file_size, 0) > 1:
+            try:
+                ph_v = compute_partial_hash(p, m.file_size)
+            except OSError:
+                ph_v = None
+        return m, dh_v, ph_v
+
+    with ThreadPoolExecutor(max_workers=_CLEANER_WORKERS) as pool:
+        futs = [pool.submit(_worker, ent) for ent in entries_list]
+        done = 0
+        for fut in as_completed(futs):
+            if cancel_check and cancel_check():
+                pool.shutdown(wait=False, cancel_futures=True)
+                return []
+            m_it, dh_it, ph_it = fut.result()
+            metas.append(m_it)
+            if dh_it is not None:
+                dhash_by_path[m_it.path] = dh_it
+            if ph_it is not None:
+                partial_by_path[m_it.path] = ph_it
+            done += 1
+            if progress_cb and (done == 1 or done % 15 == 0 or done == total):
+                progress_cb(done, max(total, 1), f"Analyzuji metadata a otisky ({done}/{total}): {m_it.path.name}")
 
     # Nejkvalitnější originál vždy vlevo
     metas.sort(
@@ -331,10 +391,16 @@ def _scan_all_folder_mode(
     for i, meta in enumerate(metas, start=1):
         if cancel_check and cancel_check():
             break
-        if progress_cb and (i == 1 or i % 15 == 0 or i == total):
-            progress_cb(i, max(total, 1), f"Hledám duplikáty ({i}/{total}): {meta.path.name}")
+        if progress_cb and (i == 1 or i % 25 == 0 or i == total):
+            progress_cb(i, max(total, 1), f"Páruji duplikáty ({i}/{total}): {meta.path.name}")
 
-        orig, mtype, ph, fh, dh = index.find_match(meta.path, meta.file_size, meta.is_video)
+        orig, mtype, ph, fh, dh = index.find_match(
+            meta.path,
+            meta.file_size,
+            meta.is_video,
+            precomputed_dhash=dhash_by_path.get(meta.path),
+            precomputed_partial=partial_by_path.get(meta.path),
+        )
         if orig is not None:
             orig_meta = meta_by_path[orig.source_path]
             pairs.append(
