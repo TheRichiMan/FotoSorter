@@ -18,12 +18,13 @@ Pro běžné používání na jakémkoliv počítači **nepotřebuješ Python an
 
 ## Hlavní funkce a technické řešení
 
-* **Flexibilní hierarchie třídění (roky / měsíce / dny × poloha × spešl názvy složek)**
-  * Třídění **jen na roky** (`2024`), po měsících (`2024/2024-05` nebo `2024/05 - Květen`), po dnech, podle polohy, nebo jejich kombinace (`Čas → Poloha`, `Poloha → Čas`).
-  * **Chytré zachování specifických („spešl“) názvů složek:** pravidlový filtr automaticky ignoruje technické a obecné složky (`DCIM`, `100APPLE`, `Camera`, `Záloha`, `Mobil`, `WhatsApp Images`, datumové složky) a zachová jen smysluplné názvy akcí (`Svatba`, `Chorvatsko`…) — na výběr jako podsložka v roce/měsíci (`2024\Svatba\foto.jpg`), nadřazená složka (`Svatba\2024\foto.jpg`), samostatná složka v kořeni (`Svatba\foto.jpg`), nebo štítek v názvu souboru (`2024\Svatba_foto.jpg`).
+* **Flexibilní hierarchie třídění a rychlé šablony na 1 kliknutí**
+  * Přímá struktura **Rok \ Měsíc \ rovnou fotky** (`2024\05\foto.jpg`, `2024\05 - Květen\foto.jpg` nebo `2024\Květen\foto.jpg`), **jen roky** (`2024\foto.jpg`), po dnech, podle polohy, nebo kombinace (`Čas → Poloha`, `Poloha → Čas`) včetně jednoklikových předvoleb.
+  * **Chytré zachování specifických („spešl“) názvů složek:** pravidlový filtr automaticky ignoruje technické a obecné složky (`DCIM`, `100APPLE`, `Camera`, `Záloha`, `Mobil`, `WhatsApp Images`, datumové složky) a zachová jen smysluplné názvy akcí (`Svatba`, `Chorvatsko`…) — volitelně jako podsložka, nadřazená složka, samostatně v kořeni nebo štítek v názvu souboru.
   * **Lokální reverzní geokódování:** převod GPS souřadnic na české názvy zemí a měst pomocí lokálního KD-stromu nad databází GeoNames (~140 000+ měst) s prostorovou keší (~100m mřížka).
-* **Víceúrovňové čtení metadat (bez externích CLI závislostí)**
+* **Víceúrovňové čtení metadat a obnova Google Takeout (.json)**
   * Podpora běžných fotek (`JPG`, `PNG`, `WEBP`, `TIFF`, `BMP`, `GIF`), **Apple HEIC/HEIF** (`pillow-heif`), **RAW formátů** (`CR2`, `CR3`, `NEF`, `ARW`, `DNG`, `ORF`, `RW2` přes vlastní binární TIFF/EXIF parser) i **videí** (`MP4`, `MOV`, `M4V`, `3GP` – vlastní binární čtení `mvhd` časového razítka a ISO-6709 `©xyz` GPS atomu).
+  * **Obnova metadat z Google Fotek (Google Takeout `.json`):** automaticky dočte chybějící datum pořízení (`photoTakenTime`) i GPS souřadnice (`geoData`) z párových `.json` / `.supplemental-metadata.json` souborů bez zaplevelení složky ostatních souborů.
   * Záložní extrakce data z názvů souborů (mobily, snímky obrazovky i WhatsApp `IMG-YYYYMMDD-WA...`) a volitelný filtr období (`Od – Do`).
 * **Dvoustupňová detekce duplikátů (inspirováno nástrojem Czkawka)**
   * **Přesné duplikáty:** rychlá filtrace `velikost souboru → částečný hash (první a poslední 64 KB) → plný SHA-256` s nulovým rizikem falešné shody.
@@ -32,6 +33,7 @@ Pro běžné používání na jakémkoliv počítači **nepotřebuješ Python an
 * **Vysoká rychlost zpracování**
   * Vícevláknová jednoprůchodová analýza (`ThreadPoolExecutor`), přímé podvzorkování JPEG DCT bloků (`libjpeg draft`), rychlý průchod adresářů přes `os.scandir` s O(1) mezipamětí sidecarů, odložené načítání geokodéru a jaderné kopírování přes Win32 `CopyFileW`.
 * **Chytré funkce (záložka 2. Chytré funkce)**
+  * **Oddělení videí, RAW snímků a podle fotoaparátu:** volitelné směrování videí (`2024\05\Videa\` nebo `Videa\2024\05\`), oddělení RAW souborů (`2024\05\RAW\`) při focení `RAW + JPG`, rozdělení do podsložek podle modelu fotoaparátu/telefonu z EXIFu i přejmenování s názvem zařízení.
   * **Automatické seskupování událostí a sériových snímků (Burst):** seskupí nepojmenované fotky podle časových mezer do událostí a u rychlých sekvencí snímků ponechá nejostřejší záběr jako hlavní a ostatní odloží do `série/`.
   * **Oddělení snímků obrazovky a chatů:** automaticky rozpozná `Screenshots` a přeposlané soubory z aplikací `WhatsApp`, `Messenger`, `Telegram`, `Signal` či `Viber` do samostatných složek mimo běžné rodinné fotky.
   * **Detekce rozmazaných a poškozených fotek:** měření ostrosti hran přes rozptyl 2D Laplaciánu (`numpy`) + kontrola integrity obrazových dat (poškozené soubory jdou do `Poškozené/`, silně rozmazané do `rozmazané/`).
@@ -40,8 +42,8 @@ Pro běžné používání na jakémkoliv počítači **nepotřebuješ Python an
 * **Párování sidecarů a oddělení ostatních souborů**
   * Automatické párování **sidecar souborů (`.xmp`, `.aae`)** z Lightroomu a iPhonu včetně synchronizovaného přejmenování podle data.
   * **Ostatní soubory mimo média** (`PDF`, `DOCX`, `XLSX`, `TXT`…) lze automaticky odložit do složky `Ostatní_soubory/` při plném zachování jejich původních nadřazených složek.
-* **Bezpečnost dat a vizuální správce duplikátů**
-  * Režim **Náhled nanečisto (Dry-run)** s filtrováním a exportem do UTF-8 BOM CSV pro Excel + kontrola volného místa na disku.
+* **Bezpečnost dat, živý inspektor a vizuální správce duplikátů**
+  * Režim **Náhled nanečisto (Dry-run)** s okamžitým textovým vyhledáváním, bočním náhledem vybrané fotky, odhadem zbývajícího času (ETA), exportem do UTF-8 BOM CSV pro Excel a kontrolou volného místa na disku.
   * Transakční JSON žurnál pro návrat celé operace jedním kliknutím (**Vrátit poslední akci / Undo**).
   * Záložka **Promazat duplikáty**: boční porovnání náhledů i metadat obou souborů, klávesové zkratky a bezpečné mazání přímo do **Koše Windows** přes nativní Win32 API (`shell32.SHFileOperationW` pomocí `ctypes`).
 

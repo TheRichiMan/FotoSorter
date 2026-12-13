@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import struct
@@ -21,6 +22,18 @@ except Exception:
     HEIF_AVAILABLE = False
 
 
+RAW_PHOTO_EXTENSIONS = {
+    ".cr2",
+    ".cr3",
+    ".nef",
+    ".arw",
+    ".dng",
+    ".orf",
+    ".rw2",
+    ".pef",
+    ".srw",
+}
+
 PHOTO_EXTENSIONS = {
     ".jpg",
     ".jpeg",
@@ -32,15 +45,7 @@ PHOTO_EXTENSIONS = {
     ".gif",
     ".heic",
     ".heif",
-    ".cr2",
-    ".cr3",
-    ".nef",
-    ".arw",
-    ".dng",
-    ".orf",
-    ".rw2",
-    ".pef",
-    ".srw",
+    *RAW_PHOTO_EXTENSIONS,
 }
 
 VIDEO_EXTENSIONS = {
@@ -138,6 +143,11 @@ class MediaMetadata:
     camera_model: str = ""
     software: str = ""
     user_comment: str = ""
+    takeout_json: Optional[Path] = None
+
+    @property
+    def is_raw(self) -> bool:
+        return self.path.suffix.lower() in RAW_PHOTO_EXTENSIONS
 
     @property
     def pixel_count(self) -> int:
@@ -244,6 +254,59 @@ def _clean_exif_str(val: Any) -> str:
     return str(val).replace("\x00", "").strip()
 
 
+def parse_pillow_exif(
+    exif: Any,
+) -> Tuple[Optional[datetime], Optional[Tuple[float, float]], str, str, str, str, int]:
+    """Rozparsuje již načtený Pillow EXIF objekt (vrací dt, gps, make, model, software, user_comment, orientation)."""
+    dt: Optional[datetime] = None
+    gps: Optional[Tuple[float, float]] = None
+    make, model, software, user_comment = "", "", "", ""
+    orientation = 1
+
+    if not exif:
+        return dt, gps, make, model, software, user_comment, orientation
+
+    try:
+        orientation = int(exif.get(274, 1) or 1)
+    except Exception:
+        orientation = 1
+
+    make = _clean_exif_str(exif.get(TAG_MAKE))
+    model = _clean_exif_str(exif.get(TAG_MODEL))
+    software = _clean_exif_str(exif.get(TAG_SOFTWARE))
+
+    exif_ifd = {}
+    try:
+        exif_ifd = exif.get_ifd(EXIF_IFD_TAG) or {}
+    except Exception:
+        pass
+
+    user_comment = _clean_exif_str(exif_ifd.get(TAG_USER_COMMENT))
+
+    for candidate in (
+        exif_ifd.get(TAG_DATETIME_ORIGINAL),
+        exif_ifd.get(TAG_DATETIME_DIGITIZED),
+        exif.get(TAG_DATETIME_ORIGINAL),
+        exif.get(TAG_DATETIME_DIGITIZED),
+        exif.get(TAG_DATETIME),
+    ):
+        dt = _parse_exif_datetime(candidate)
+        if dt:
+            break
+
+    gps_ifd = {}
+    try:
+        gps_ifd = exif.get_ifd(GPS_IFD_TAG) or {}
+    except Exception:
+        pass
+    if not gps_ifd:
+        raw_gps = exif.get(GPS_IFD_TAG)
+        if isinstance(raw_gps, dict):
+            gps_ifd = raw_gps
+    gps = _extract_gps_from_ifd(gps_ifd)
+    return dt, gps, make, model, software, user_comment, orientation
+
+
 def _extract_via_pillow(
     path: Path,
 ) -> Tuple[Optional[datetime], Optional[Tuple[float, float]], int, int, str, str, str, str]:
@@ -255,41 +318,7 @@ def _extract_via_pillow(
     try:
         with Image.open(path) as img:
             width, height = img.size
-            exif = img.getexif()
-            if exif:
-                make = _clean_exif_str(exif.get(TAG_MAKE))
-                model = _clean_exif_str(exif.get(TAG_MODEL))
-                software = _clean_exif_str(exif.get(TAG_SOFTWARE))
-
-                exif_ifd = {}
-                try:
-                    exif_ifd = exif.get_ifd(EXIF_IFD_TAG) or {}
-                except Exception:
-                    pass
-
-                user_comment = _clean_exif_str(exif_ifd.get(TAG_USER_COMMENT))
-
-                for candidate in (
-                    exif_ifd.get(TAG_DATETIME_ORIGINAL),
-                    exif_ifd.get(TAG_DATETIME_DIGITIZED),
-                    exif.get(TAG_DATETIME_ORIGINAL),
-                    exif.get(TAG_DATETIME_DIGITIZED),
-                    exif.get(TAG_DATETIME),
-                ):
-                    dt = _parse_exif_datetime(candidate)
-                    if dt:
-                        break
-
-                gps_ifd = {}
-                try:
-                    gps_ifd = exif.get_ifd(GPS_IFD_TAG) or {}
-                except Exception:
-                    pass
-                if not gps_ifd:
-                    raw_gps = exif.get(GPS_IFD_TAG)
-                    if isinstance(raw_gps, dict):
-                        gps_ifd = raw_gps
-                gps = _extract_gps_from_ifd(gps_ifd)
+            dt, gps, make, model, software, user_comment, _ = parse_pillow_exif(img.getexif())
     except Exception:
         pass
 
@@ -464,10 +493,153 @@ def parse_date_from_filename(filename: str) -> Optional[datetime]:
     return None
 
 
+_EDITED_SUFFIX_RE = re.compile(r"[-_](?:edited|upraveno|edit)$", re.IGNORECASE)
+
+
+def find_google_takeout_json(media_path: Path) -> Optional[Path]:
+    """Najde párový Google Takeout .json metadata soubor (pokud ve stejné složce existuje)."""
+    parent = media_path.parent
+    name = media_path.name
+    stem = media_path.stem
+    candidates = [
+        parent / f"{name}.json",
+        parent / f"{name}.supplemental-metadata.json",
+        parent / f"{stem}.json",
+    ]
+    clean_stem = _EDITED_SUFFIX_RE.sub("", stem)
+    if clean_stem != stem:
+        candidates.append(parent / f"{clean_stem}{media_path.suffix}.json")
+        candidates.append(parent / f"{clean_stem}.json")
+
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def parse_google_takeout_json(json_path: Path) -> Tuple[Optional[datetime], Optional[Tuple[float, float]], bool]:
+    """Přečte datum pořízení (photoTakenTime) a GPS (geoData) z Google Takeout JSONu.
+
+    Vrací (dt, gps, je_skutecne_takeout_json).
+    """
+    try:
+        if json_path.stat().st_size > 256 * 1024:
+            return None, None, False
+        data = json.loads(json_path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return None, None, False
+
+    if not isinstance(data, dict):
+        return None, None, False
+
+    is_takeout = ("photoTakenTime" in data) or ("geoData" in data) or ("geoDataExif" in data)
+    if not is_takeout:
+        return None, None, False
+
+    dt: Optional[datetime] = None
+    for time_key in ("photoTakenTime", "creationTime"):
+        t_obj = data.get(time_key)
+        if isinstance(t_obj, dict) and t_obj.get("timestamp"):
+            try:
+                ts = int(t_obj["timestamp"])
+                cand_dt = datetime.fromtimestamp(ts)
+                if 1970 <= cand_dt.year <= 2100:
+                    dt = cand_dt
+                    break
+            except Exception:
+                continue
+
+    gps: Optional[Tuple[float, float]] = None
+    for geo_key in ("geoData", "geoDataExif"):
+        g_obj = data.get(geo_key)
+        if isinstance(g_obj, dict):
+            try:
+                lat = float(g_obj.get("latitude", 0.0) or 0.0)
+                lon = float(g_obj.get("longitude", 0.0) or 0.0)
+                if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0 and not (abs(lat) < 1e-6 and abs(lon) < 1e-6):
+                    gps = (lat, lon)
+                    break
+            except Exception:
+                continue
+
+    return dt, gps, True
+
+
+def finalize_metadata_fallbacks(
+    path: Path,
+    is_video: bool,
+    file_size: int,
+    mtime: Optional[float],
+    dt: Optional[datetime],
+    date_source: str,
+    gps: Optional[Tuple[float, float]],
+    width: int,
+    height: int,
+    make: str,
+    model: str,
+    software: str,
+    user_comment: str,
+    use_mtime_fallback: bool = True,
+    use_takeout_json: bool = True,
+    takeout_json_cand: Optional[Path] = None,
+    check_disk_for_takeout: bool = True,
+) -> MediaMetadata:
+    """Doplní chybějící datum/GPS z Google Takeout JSONu, názvu souboru nebo mtime."""
+    matched_takeout: Optional[Path] = None
+    if use_takeout_json:
+        j_cand = takeout_json_cand
+        if j_cand is None and check_disk_for_takeout and (dt is None or gps is None):
+            j_cand = find_google_takeout_json(path)
+        if j_cand is not None:
+            tk_dt, tk_gps, is_tk = parse_google_takeout_json(j_cand)
+            if is_tk:
+                matched_takeout = j_cand
+                if dt is None and tk_dt is not None:
+                    dt = tk_dt
+                    date_source = "Google Takeout"
+                if gps is None and tk_gps is not None:
+                    gps = tk_gps
+
+    if dt is None:
+        fn_dt = parse_date_from_filename(path.name)
+        if fn_dt is not None:
+            dt = fn_dt
+            date_source = "Název souboru"
+
+    if dt is None and use_mtime_fallback and mtime is not None:
+        try:
+            dt = datetime.fromtimestamp(mtime)
+            date_source = "Datum souboru"
+        except Exception:
+            pass
+
+    return MediaMetadata(
+        path=path,
+        is_video=is_video,
+        file_size=file_size,
+        capture_dt=dt,
+        date_source=date_source,
+        gps=gps,
+        width=width,
+        height=height,
+        camera_make=make,
+        camera_model=model,
+        software=software,
+        user_comment=user_comment,
+        takeout_json=matched_takeout,
+    )
+
+
 def extract_metadata(
     path: Path,
     use_mtime_fallback: bool = True,
     known_stat: Optional[os.stat_result] = None,
+    use_takeout_json: bool = True,
+    takeout_json_cand: Optional[Path] = None,
+    check_disk_for_takeout: bool = True,
 ) -> MediaMetadata:
     ext = path.suffix.lower()
     is_video = ext in VIDEO_EXTENSIONS
@@ -503,30 +675,22 @@ def extract_metadata(
             if gps is None and raw_gps is not None:
                 gps = raw_gps
 
-    if dt is None:
-        fn_dt = parse_date_from_filename(path.name)
-        if fn_dt is not None:
-            dt = fn_dt
-            date_source = "Název souboru"
-
-    if dt is None and use_mtime_fallback and mtime is not None:
-        try:
-            dt = datetime.fromtimestamp(mtime)
-            date_source = "Datum souboru"
-        except Exception:
-            pass
-
-    return MediaMetadata(
+    return finalize_metadata_fallbacks(
         path=path,
         is_video=is_video,
         file_size=file_size,
-        capture_dt=dt,
+        mtime=mtime,
+        dt=dt,
         date_source=date_source,
         gps=gps,
         width=width,
         height=height,
-        camera_make=make,
-        camera_model=model,
+        make=make,
+        model=model,
         software=software,
         user_comment=user_comment,
+        use_mtime_fallback=use_mtime_fallback,
+        use_takeout_json=use_takeout_json,
+        takeout_json_cand=takeout_json_cand,
+        check_disk_for_takeout=check_disk_for_takeout,
     )

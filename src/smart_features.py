@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import unicodedata
 from datetime import datetime, timedelta
@@ -12,7 +13,13 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from .duplicates import dhash_from_gray_image
-from .metadata import MediaMetadata
+from .metadata import (
+    VIDEO_EXTENSIONS,
+    MediaMetadata,
+    extract_metadata,
+    finalize_metadata_fallbacks,
+    parse_pillow_exif,
+)
 
 RASTER_IMAGE_EXTENSIONS = {
     ".jpg",
@@ -226,6 +233,122 @@ def analyze_image_fast(
     )
     score = float(np.var(lap))
     return False, score, dh
+
+
+def extract_and_analyze_single_pass(
+    path: Path,
+    use_mtime_fallback: bool = True,
+    known_stat: Optional[os.stat_result] = None,
+    check_corrupt: bool = False,
+    compute_blur: bool = False,
+    compute_visual_hash: bool = False,
+    use_takeout_json: bool = True,
+    takeout_json_cand: Optional[Path] = None,
+    check_disk_for_takeout: bool = True,
+) -> Tuple[MediaMetadata, bool, Optional[float], Optional[int]]:
+    """Jediné otevření souboru pro vše najednou:
+    EXIF + rozlišení + Google Takeout JSON + kontrola čitelnosti + ostrost (Laplacián) + 64bit dHash.
+
+    Vrací: (MediaMetadata, je_poskozeny, skore_ostrosti, dhash)
+    """
+    ext = path.suffix.lower()
+    need_pixels = check_corrupt or compute_blur or compute_visual_hash
+
+    # Pro videa, RAW soubory nebo čistě EXIF režim bez dekódování pixelů použijeme přímý parser hlavičky
+    if ext in VIDEO_EXTENSIONS or ext not in RASTER_IMAGE_EXTENSIONS or not need_pixels:
+        meta = extract_metadata(
+            path,
+            use_mtime_fallback=use_mtime_fallback,
+            known_stat=known_stat,
+            use_takeout_json=use_takeout_json,
+            takeout_json_cand=takeout_json_cand,
+            check_disk_for_takeout=check_disk_for_takeout,
+        )
+        return meta, False, None, None
+
+    try:
+        stat = known_stat if known_stat is not None else path.stat()
+        file_size = stat.st_size
+        mtime = stat.st_mtime
+    except OSError:
+        file_size = 0
+        mtime = None
+
+    dt: Optional[datetime] = None
+    gps: Optional[Tuple[float, float]] = None
+    date_source = "Bez data"
+    width, height = 0, 0
+    make, model, software, user_comment = "", "", "", ""
+    is_corrupt = False
+    sharp_score: Optional[float] = None
+    dh_val: Optional[int] = None
+    arr = None
+
+    try:
+        with Image.open(path) as img:
+            width, height = img.size
+            dt, gps, make, model, software, user_comment, orientation = parse_pillow_exif(img.getexif())
+            if dt is not None:
+                date_source = "EXIF"
+
+            if img.format == "JPEG":
+                try:
+                    target_sz = (512, 512) if compute_blur else (64, 64)
+                    img.draft("L", target_sz)
+                except Exception:
+                    pass
+            img.load()
+
+            if compute_blur or compute_visual_hash:
+                if orientation and orientation != 1:
+                    img = ImageOps.exif_transpose(img)
+                gray = img if img.mode == "L" else img.convert("L")
+                if compute_visual_hash:
+                    dh_val = dhash_from_gray_image(gray)
+                if compute_blur:
+                    gw, gh = gray.size
+                    if gw >= 8 and gh >= 8:
+                        max_side = max(gw, gh)
+                        if max_side > 512:
+                            scale = 512.0 / max_side
+                            gray = gray.resize(
+                                (max(8, int(gw * scale)), max(8, int(gh * scale))),
+                                Image.Resampling.BILINEAR,
+                            )
+                        arr = np.asarray(gray, dtype=np.float32)
+    except Exception:
+        is_corrupt = True
+
+    if not is_corrupt and arr is not None:
+        lap = (
+            -4.0 * arr[1:-1, 1:-1]
+            + arr[:-2, 1:-1]
+            + arr[2:, 1:-1]
+            + arr[1:-1, :-2]
+            + arr[1:-1, 2:]
+        )
+        sharp_score = float(np.var(lap))
+
+    meta = finalize_metadata_fallbacks(
+        path=path,
+        is_video=False,
+        file_size=file_size,
+        mtime=mtime,
+        dt=dt,
+        date_source=date_source,
+        gps=gps,
+        width=width,
+        height=height,
+        make=make,
+        model=model,
+        software=software,
+        user_comment=user_comment,
+        use_mtime_fallback=use_mtime_fallback,
+        use_takeout_json=use_takeout_json,
+        takeout_json_cand=takeout_json_cand,
+        check_disk_for_takeout=check_disk_for_takeout,
+    )
+    return meta, is_corrupt, sharp_score, dh_val
 
 
 def analyze_image_quality(

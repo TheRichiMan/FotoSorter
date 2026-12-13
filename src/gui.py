@@ -13,7 +13,9 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional
 
-from .cleaner import format_file_size
+from PIL import ImageTk
+
+from .cleaner import format_file_size, render_thumbnail
 from .cleaner_tab import DuplicateCleanerTab
 from .smart_tab import SmartFeaturesTab
 from .sorter import (
@@ -138,11 +140,11 @@ class FotoTridicApp(tk.Tk):
         self.var_skip_already_in_dest = tk.BooleanVar(value=True)
 
         self.var_primary_mode = tk.StringVar(value="time")
-        self.var_time_format_label = tk.StringVar(value=TIME_FORMAT_LABELS["Y/YM"])
+        self.var_time_format_label = tk.StringVar(value=TIME_FORMAT_LABELS["Y/M"])
         self.var_location_format_label = tk.StringVar(value=LOCATION_FORMAT_LABELS["country/city"])
         self.var_no_gps_label = tk.StringVar(value="Složka Bez_polohy")
         self.var_rename_label = tk.StringVar(value=RENAME_MODE_LABELS["keep"])
-        self.var_album_label = tk.StringVar(value=ALBUM_MODE_LABELS["subfolder"])
+        self.var_album_label = tk.StringVar(value=ALBUM_MODE_LABELS["ignore"])
         self.var_mtime_fallback = tk.BooleanVar(value=True)
         self.var_skip_small = tk.BooleanVar(value=False)
         self.var_pair_sidecars = tk.BooleanVar(value=True)
@@ -168,6 +170,10 @@ class FotoTridicApp(tk.Tk):
         self.var_current_item = tk.StringVar(value="—")
         self.var_current_dest = tk.StringVar(value="Vyber zdrojovou a cílovou složku a klikni na Náhled nanečisto nebo Spustit třídění.")
         self.var_filter = tk.StringVar(value="all")
+        self.var_search = tk.StringVar(value="")
+        self._row_action_by_iid: Dict[str, PlannedAction] = {}
+        self._preview_thumb_ref: Optional[ImageTk.PhotoImage] = None
+        self._selected_preview_action: Optional[PlannedAction] = None
 
         # Mapy label -> klíč
         self._time_label_to_key: Dict[str, str] = {v: k for k, v in TIME_FORMAT_LABELS.items()}
@@ -341,13 +347,33 @@ class FotoTridicApp(tk.Tk):
         ttk.Label(opts_row2, text="(např. 2024 nebo 1.5.2024)", style="Muted.TLabel").pack(side="left")
 
         # --- Karta 2: Způsob řazení ---
-        card_order = ttk.LabelFrame(parent, text="  Jak fotky roztřídit do složek  ", padding=(12, 8))
-        card_order.pack(fill="x", padx=6, pady=6)
+        card_order = ttk.LabelFrame(parent, text="  Struktura cílových složek (jak fotky roztřídit)  ", padding=(12, 6))
+        card_order.pack(fill="x", padx=6, pady=4)
         card_order.columnconfigure(1, weight=1)
         card_order.columnconfigure(3, weight=1)
 
+        # Rychlé šablony struktury na 1 kliknutí
+        preset_row = ttk.Frame(card_order, style="Card.TFrame")
+        preset_row.grid(row=0, column=0, columnspan=4, sticky="ew", pady=(0, 6))
+        ttk.Label(preset_row, text="Rychlá šablona:", style="Card.TLabel", font=("Segoe UI", 9, "bold")).pack(
+            side="left", padx=(0, 8)
+        )
+        for p_lbl, p_mode, p_tf, p_alb in (
+            ("Rok \\ Měsíc \\ fotky  (2024\\05)", "time", "Y/M", "ignore"),
+            ("Rok \\ 05 - Květen \\ fotky", "time", "Y/M_name", "ignore"),
+            ("Rok \\ Květen \\ fotky", "time", "Y/M_cz", "ignore"),
+            ("Rok \\ Měsíc \\ Akce", "time", "Y/M", "subfolder"),
+            ("Jen Rok \\ fotky", "time", "Y", "ignore"),
+            ("Země \\ Město \\ Rok", "location_time", "Y", "ignore"),
+        ):
+            ttk.Button(
+                preset_row,
+                text=p_lbl,
+                command=lambda m=p_mode, tf=p_tf, al=p_alb: self._apply_structure_preset(m, tf, al),
+            ).pack(side="left", padx=(0, 5))
+
         mode_row = ttk.Frame(card_order, style="Card.TFrame")
-        mode_row.grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 8))
+        mode_row.grid(row=1, column=0, columnspan=4, sticky="w", pady=(0, 5))
         ttk.Label(mode_row, text="Režim:", style="Card.TLabel", font=("Segoe UI", 9, "bold")).pack(
             side="left", padx=(0, 12)
         )
@@ -361,20 +387,20 @@ class FotoTridicApp(tk.Tk):
             ).pack(side="left", padx=(0, 16))
 
         ttk.Label(card_order, text="Rozdělení času:", style="Card.TLabel").grid(
-            row=1, column=0, sticky="w", pady=4, padx=(0, 8)
+            row=2, column=0, sticky="w", pady=3, padx=(0, 8)
         )
         self.combo_time = ttk.Combobox(
             card_order,
             textvariable=self.var_time_format_label,
             values=list(TIME_FORMAT_LABELS.values()),
             state="readonly",
-            width=42,
+            width=46,
         )
-        self.combo_time.grid(row=1, column=1, sticky="ew", pady=4, padx=(0, 18))
+        self.combo_time.grid(row=2, column=1, sticky="ew", pady=3, padx=(0, 18))
         self.combo_time.bind("<<ComboboxSelected>>", lambda _e: self._on_options_changed())
 
         ttk.Label(card_order, text="Rozdělení polohy:", style="Card.TLabel").grid(
-            row=1, column=2, sticky="w", pady=4, padx=(0, 8)
+            row=2, column=2, sticky="w", pady=3, padx=(0, 8)
         )
         self.combo_loc = ttk.Combobox(
             card_order,
@@ -383,11 +409,11 @@ class FotoTridicApp(tk.Tk):
             state="readonly",
             width=30,
         )
-        self.combo_loc.grid(row=1, column=3, sticky="ew", pady=4)
+        self.combo_loc.grid(row=2, column=3, sticky="ew", pady=3)
         self.combo_loc.bind("<<ComboboxSelected>>", lambda _e: self._on_options_changed())
 
         ttk.Label(card_order, text="Fotka bez GPS:", style="Card.TLabel").grid(
-            row=2, column=0, sticky="w", pady=4, padx=(0, 8)
+            row=3, column=0, sticky="w", pady=3, padx=(0, 8)
         )
         self.combo_no_gps = ttk.Combobox(
             card_order,
@@ -395,17 +421,17 @@ class FotoTridicApp(tk.Tk):
             values=list(self._no_gps_label_to_key.keys()),
             state="readonly",
         )
-        self.combo_no_gps.grid(row=2, column=1, sticky="ew", pady=4, padx=(0, 18))
+        self.combo_no_gps.grid(row=3, column=1, sticky="ew", pady=3, padx=(0, 18))
         self.combo_no_gps.bind("<<ComboboxSelected>>", lambda _e: self._on_options_changed())
 
         ttk.Checkbutton(
             card_order,
-            text="Bez EXIF/názvu použít datum úpravy souboru (jinak složka Bez_data)",
+            text="Bez EXIF/názvu použít datum souboru (jinak Bez_data)",
             variable=self.var_mtime_fallback,
-        ).grid(row=2, column=2, columnspan=2, sticky="w", pady=4)
+        ).grid(row=3, column=2, columnspan=2, sticky="w", pady=3)
 
         ttk.Label(card_order, text="Přejmenování:", style="Card.TLabel").grid(
-            row=3, column=0, sticky="w", pady=4, padx=(0, 8)
+            row=4, column=0, sticky="w", pady=3, padx=(0, 8)
         )
         self.combo_rename = ttk.Combobox(
             card_order,
@@ -413,11 +439,11 @@ class FotoTridicApp(tk.Tk):
             values=list(RENAME_MODE_LABELS.values()),
             state="readonly",
         )
-        self.combo_rename.grid(row=3, column=1, sticky="ew", pady=4, padx=(0, 18))
+        self.combo_rename.grid(row=4, column=1, sticky="ew", pady=3, padx=(0, 18))
         self.combo_rename.bind("<<ComboboxSelected>>", lambda _e: self._on_options_changed())
 
-        ttk.Label(card_order, text="Specifické složky:", style="Card.TLabel").grid(
-            row=3, column=2, sticky="w", pady=4, padx=(0, 8)
+        ttk.Label(card_order, text="Původní složky:", style="Card.TLabel").grid(
+            row=4, column=2, sticky="w", pady=3, padx=(0, 8)
         )
         self.combo_album = ttk.Combobox(
             card_order,
@@ -425,20 +451,21 @@ class FotoTridicApp(tk.Tk):
             values=list(ALBUM_MODE_LABELS.values()),
             state="readonly",
         )
-        self.combo_album.grid(row=3, column=3, sticky="ew", pady=4)
+        self.combo_album.grid(row=4, column=3, sticky="ew", pady=3)
         self.combo_album.bind("<<ComboboxSelected>>", lambda _e: self._on_options_changed())
 
-        # Živý náhled výsledné cesty
+        # Živý náhled výsledné cesty + přehled zapnutých chytrých funkcí
         preview_box = tk.Frame(card_order, bg="#EEF4FB", highlightbackground="#C5D7EC", highlightthickness=1)
-        preview_box.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(10, 2))
+        preview_box.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(8, 2))
+        preview_box.columnconfigure(1, weight=1)
 
         tk.Label(
             preview_box,
-            text="Ukázka výsledné struktury:",
+            text="Živá ukázka výsledné cesty:",
             bg="#EEF4FB",
             fg="#1E3A5F",
             font=("Segoe UI", 9, "bold"),
-        ).grid(row=0, column=0, sticky="w", padx=10, pady=(6, 2), columnspan=2)
+        ).grid(row=0, column=0, sticky="w", padx=10, pady=(5, 1), columnspan=2)
 
         tk.Label(preview_box, text="Originál:", bg="#EEF4FB", fg="#334155", font=("Segoe UI", 9)).grid(
             row=1, column=0, sticky="w", padx=(10, 6), pady=1
@@ -448,7 +475,7 @@ class FotoTridicApp(tk.Tk):
             textvariable=self.var_example_orig,
             bg="#EEF4FB",
             fg="#0F172A",
-            font=("Consolas", 10),
+            font=("Consolas", 10, "bold"),
         ).grid(row=1, column=1, sticky="w", pady=1)
 
         tk.Label(preview_box, text="Duplikát:", bg="#EEF4FB", fg="#334155", font=("Segoe UI", 9)).grid(
@@ -463,7 +490,7 @@ class FotoTridicApp(tk.Tk):
         ).grid(row=2, column=1, sticky="w", pady=1)
 
         tk.Label(preview_box, text="Ostatní:", bg="#EEF4FB", fg="#334155", font=("Segoe UI", 9)).grid(
-            row=3, column=0, sticky="w", padx=(10, 6), pady=(1, 6)
+            row=3, column=0, sticky="w", padx=(10, 6), pady=(1, 4)
         )
         tk.Label(
             preview_box,
@@ -471,7 +498,23 @@ class FotoTridicApp(tk.Tk):
             bg="#EEF4FB",
             fg="#1D4ED8",
             font=("Consolas", 10),
-        ).grid(row=3, column=1, sticky="w", pady=(1, 6))
+        ).grid(row=3, column=1, sticky="w", pady=(1, 4))
+
+        smart_strip = tk.Frame(preview_box, bg="#E2ECF8")
+        smart_strip.grid(row=4, column=0, columnspan=3, sticky="ew")
+        tk.Label(
+            smart_strip,
+            textvariable=self.var_smart_summary,
+            bg="#E2ECF8",
+            fg="#1E3A5F",
+            font=("Segoe UI", 8),
+            anchor="w",
+        ).pack(side="left", padx=10, pady=3)
+        ttk.Button(
+            smart_strip,
+            text="Upravit chytré funkce →",
+            command=lambda: self.notebook.select(self.tab_smart),
+        ).pack(side="right", padx=6, pady=2)
 
         # --- Spodní řada: dvě karty vedle sebe (Duplikáty | Způsob provedení) ---
         bottom_cards = ttk.Frame(parent)
@@ -615,14 +658,14 @@ class FotoTridicApp(tk.Tk):
         filter_bar = ttk.Frame(parent)
         filter_bar.pack(fill="x", padx=6, pady=(0, 6))
 
-        ttk.Label(filter_bar, text="Zobrazit:").pack(side="left", padx=(0, 8))
+        ttk.Label(filter_bar, text="Filtr:").pack(side="left", padx=(0, 6))
         for val, text in (
             ("all", "Vše"),
-            ("original", "Jen originály"),
-            ("duplicates", "Jen duplikáty"),
-            ("quality", "Rozmazané / Série / Poškozené"),
-            ("other", "Ostatní soubory"),
-            ("skip", "Přeskočené / na místě"),
+            ("original", "Originály"),
+            ("duplicates", "Duplikáty"),
+            ("quality", "Rozmazané/Série/Vadné"),
+            ("other", "Ostatní"),
+            ("skip", "Přeskočené"),
         ):
             ttk.Radiobutton(
                 filter_bar,
@@ -630,25 +673,36 @@ class FotoTridicApp(tk.Tk):
                 value=val,
                 variable=self.var_filter,
                 command=self._refresh_preview_table,
-            ).pack(side="left", padx=(0, 12))
+            ).pack(side="left", padx=(0, 8))
+
+        ttk.Label(filter_bar, text="Hledat:").pack(side="left", padx=(8, 4))
+        ent_search = ttk.Entry(filter_bar, textvariable=self.var_search, width=18)
+        ent_search.pack(side="left")
+        ent_search.bind("<KeyRelease>", lambda _e: self._refresh_preview_table())
+        ttk.Button(
+            filter_bar,
+            text="✕",
+            width=3,
+            command=lambda: (self.var_search.set(""), self._refresh_preview_table()),
+        ).pack(side="left", padx=(3, 6))
 
         ttk.Button(filter_bar, text="Promazat duplikáty →", command=self._open_cleaner_from_dest).pack(
             side="right", padx=(6, 0)
         )
-        ttk.Button(filter_bar, text="Otevřít cílovou složku", command=self._open_dest_folder).pack(
+        ttk.Button(filter_bar, text="Otevřít cíl", command=self._open_dest_folder).pack(
             side="right", padx=(6, 0)
         )
         self.btn_export_csv = ttk.Button(
-            filter_bar, text="Exportovat seznam (CSV)", command=self._export_csv, state="disabled"
+            filter_bar, text="Export CSV", command=self._export_csv, state="disabled"
         )
         self.btn_export_csv.pack(side="right")
 
         # Živý průběžný výpis operací (vidíš v reálném čase každou fotku a přesun)
-        log_frame = ttk.LabelFrame(parent, text="  Živý průběh operací  ", padding=(8, 4))
+        log_frame = ttk.LabelFrame(parent, text="  Živý průběh operací  ", padding=(8, 3))
         log_frame.pack(fill="x", padx=6, pady=(0, 6))
         self.live_log = tk.Listbox(
             log_frame,
-            height=4,
+            height=3,
             bg="#F8FAFC",
             fg="#0F172A",
             font=("Consolas", 9),
@@ -661,9 +715,14 @@ class FotoTridicApp(tk.Tk):
         self.live_log.pack(side="left", fill="x", expand=True)
         log_sb.pack(side="right", fill="y")
 
-        # Tabulka náhledu
-        table_frame = ttk.Frame(parent)
-        table_frame.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        # Hlavní oblast: vlevo tabulka náhledu, vpravo rychlý inspektor vybrané fotky
+        content_split = ttk.Frame(parent)
+        content_split.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        content_split.columnconfigure(0, weight=1)
+        content_split.rowconfigure(0, weight=1)
+
+        table_frame = ttk.Frame(content_split)
+        table_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
 
         columns = ("typ", "zdroj", "cil", "datum", "poloha", "poznamka")
         self.tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
@@ -674,12 +733,12 @@ class FotoTridicApp(tk.Tk):
         self.tree.heading("poloha", text="Poloha")
         self.tree.heading("poznamka", text="Poznámka")
 
-        self.tree.column("typ", width=110, anchor="center", stretch=False)
-        self.tree.column("zdroj", width=210, anchor="w")
-        self.tree.column("cil", width=290, anchor="w")
-        self.tree.column("datum", width=140, anchor="w", stretch=False)
-        self.tree.column("poloha", width=130, anchor="w")
-        self.tree.column("poznamka", width=160, anchor="w")
+        self.tree.column("typ", width=105, anchor="center", stretch=False)
+        self.tree.column("zdroj", width=190, anchor="w")
+        self.tree.column("cil", width=260, anchor="w")
+        self.tree.column("datum", width=145, anchor="w", stretch=False)
+        self.tree.column("poloha", width=120, anchor="w")
+        self.tree.column("poznamka", width=155, anchor="w")
 
         self.tree.tag_configure("original", background="#FFFFFF")
         self.tree.tag_configure("dup_exact", background="#FEF3C7")
@@ -699,6 +758,60 @@ class FotoTridicApp(tk.Tk):
         hsb.grid(row=1, column=0, sticky="ew")
         table_frame.rowconfigure(0, weight=1)
         table_frame.columnconfigure(0, weight=1)
+
+        self.tree.bind("<<TreeviewSelect>>", self._on_preview_row_selected)
+        self.tree.bind("<Double-1>", lambda _e: self._open_selected_preview_file())
+
+        # Pravý panel: Rychlý náhled vybraného souboru
+        insp = tk.Frame(content_split, bg="#FFFFFF", highlightbackground="#CBD5E1", highlightthickness=1, width=250)
+        insp.grid(row=0, column=1, sticky="ns")
+        insp.grid_propagate(False)
+        insp.columnconfigure(0, weight=1)
+        insp.rowconfigure(1, weight=1)
+
+        tk.Label(
+            insp,
+            text="Náhled vybrané položky",
+            bg="#EEF4FB",
+            fg="#1E3A5F",
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+            padx=8,
+            pady=5,
+        ).grid(row=0, column=0, sticky="ew")
+
+        self.lbl_insp_img = tk.Label(
+            insp,
+            text="Klikni na řádek v tabulce\npro zobrazení náhledu fotky\n(dvojklik otevře soubor)",
+            bg="#F8FAFC",
+            fg="#64748B",
+            font=("Segoe UI", 8),
+            justify="center",
+        )
+        self.lbl_insp_img.grid(row=1, column=0, sticky="nsew", padx=6, pady=6)
+
+        self.lbl_insp_meta = tk.Label(
+            insp,
+            text="—",
+            bg="#FFFFFF",
+            fg="#334155",
+            font=("Segoe UI", 8),
+            justify="left",
+            anchor="w",
+            wraplength=232,
+        )
+        self.lbl_insp_meta.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 6))
+
+        insp_btns = ttk.Frame(insp, style="Card.TFrame")
+        insp_btns.grid(row=3, column=0, sticky="ew", padx=8, pady=(0, 8))
+        self.btn_insp_open = ttk.Button(
+            insp_btns, text="Otevřít soubor", command=self._open_selected_preview_file, state="disabled"
+        )
+        self.btn_insp_open.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.btn_insp_dir = ttk.Button(
+            insp_btns, text="Složka", command=self._open_selected_preview_dir, state="disabled"
+        )
+        self.btn_insp_dir.pack(side="left")
 
     def _build_bottom_bar(self) -> None:
         bar = tk.Frame(self, bg="#E8EDF3", highlightbackground="#CBD5E1", highlightthickness=1)
@@ -980,6 +1093,14 @@ class FotoTridicApp(tk.Tk):
             self.var_phase.set(f"Přetaženo myší: přidáno {added} zdrojových složek")
             self.var_current_dest.set(f"Celkem vybráno zdrojových složek: {len(self._source_folders)}")
 
+    def _apply_structure_preset(self, primary_mode: str, time_format: str, album_mode: str) -> None:
+        self.var_primary_mode.set(primary_mode)
+        if time_format in TIME_FORMAT_LABELS:
+            self.var_time_format_label.set(TIME_FORMAT_LABELS[time_format])
+        if album_mode in ALBUM_MODE_LABELS:
+            self.var_album_label.set(ALBUM_MODE_LABELS[album_mode])
+        self._on_options_changed()
+
     def _on_options_changed(self) -> None:
         mode = self.var_primary_mode.get()
         uses_time = mode in ("time", "time_location", "location_time") or (
@@ -1022,12 +1143,12 @@ class FotoTridicApp(tk.Tk):
             include_videos=self.var_include_videos.get(),
             operation=self.var_operation.get(),
             primary_mode=self.var_primary_mode.get(),
-            time_format=self._time_label_to_key.get(self.var_time_format_label.get(), "Y/YM"),
+            time_format=self._time_label_to_key.get(self.var_time_format_label.get(), "Y/M"),
             location_format=self._loc_label_to_key.get(self.var_location_format_label.get(), "country/city"),
             no_gps_behavior=self._no_gps_label_to_key.get(self.var_no_gps_label.get(), "folder"),
             use_mtime_fallback=self.var_mtime_fallback.get(),
             rename_mode=self._rename_label_to_key.get(self.var_rename_label.get(), "keep"),
-            album_mode=self._album_label_to_key.get(self.var_album_label.get(), "subfolder"),
+            album_mode=self._album_label_to_key.get(self.var_album_label.get(), "ignore"),
             min_file_size_kb=15 if self.var_skip_small.get() else 0,
             pair_sidecars=self.var_pair_sidecars.get(),
             date_from=date_from,
@@ -1060,6 +1181,12 @@ class FotoTridicApp(tk.Tk):
             burst_window_sec=float(sm["burst_window_sec"]),  # type: ignore[arg-type]
             burst_min_photos=int(sm["burst_min_photos"]),  # type: ignore[arg-type]
             burst_folder_name=str(sm["burst_folder"]),
+            use_takeout_json=bool(sm["use_takeout_json"]),
+            separate_videos_mode=str(sm["separate_videos_mode"]),
+            videos_folder_name=str(sm["videos_folder"]),
+            separate_raws=bool(sm["separate_raws"]),
+            raws_folder_name=str(sm["raws_folder"]),
+            group_by_camera=bool(sm["group_by_camera"]),
         )
 
     def _update_live_preview(self) -> None:
@@ -1069,6 +1196,7 @@ class FotoTridicApp(tk.Tk):
         self.var_example_orig.set(f"Cíl\\{orig}")
         self.var_example_dup.set(f"Cíl\\{dup}" if not dup.startswith("(") else dup)
         self.var_example_other.set(f"Cíl\\{other}" if not other.startswith("(") else other)
+        self.var_smart_summary.set(f"Chytré funkce (záložka 2):  {self.tab_smart.active_summary()}")
 
     def _validate_folders(self) -> Optional[SortConfig]:
         valid_srcs = [p for p in self._source_folders if p.strip() and Path(p).is_dir()]
@@ -1355,7 +1483,7 @@ class FotoTridicApp(tk.Tk):
             f"Duplikáty: {res.duplicates_done}  |  Ostatní: {res.others_done}  |  Chyby: {len(res.errors)}"
         )
         self.var_phase.set("Třídění dokončeno")
-        self.var_pct_text.set(f"100 %   ({res.processed} zpracováno)")
+        self.var_pct_text.set(f"100 %   ({res.processed} zpracováno){took_suffix}")
         self.var_current_item.set("Hotovo")
         self.var_current_dest.set(done_summary)
         self._append_live_log(f"✓ HOTOVO: {done_summary}")
@@ -1389,9 +1517,20 @@ class FotoTridicApp(tk.Tk):
         self.var_status.set(f"Akce vrácena ({reverted} souborů).")
         messagebox.showinfo("Vrácení dokončeno", text)
 
-    # ------------------------------------------------------------------ Tabulka náhledu
+    # ------------------------------------------------------------------ Tabulka náhledu + inspektor fotky
     def _refresh_preview_table(self) -> None:
         self.tree.delete(*self.tree.get_children())
+        self._row_action_by_iid.clear()
+        self._selected_preview_action = None
+        self._preview_thumb_ref = None
+        self.lbl_insp_img.configure(
+            image="",
+            text="Klikni na řádek v tabulce\npro zobrazení náhledu fotky\n(dvojklik otevře soubor)",
+        )
+        self.lbl_insp_meta.configure(text="—")
+        self.btn_insp_open.configure(state="disabled")
+        self.btn_insp_dir.configure(state="disabled")
+
         plan = self._current_plan
         if not plan:
             return
@@ -1410,8 +1549,8 @@ class FotoTridicApp(tk.Tk):
         )
 
         flt = self.var_filter.get()
+        query = self.var_search.get().strip().lower()
         dest_root = plan.config.dest_dir
-        src_root = plan.config.source_dir
 
         shown = 0
         max_rows = 3000  # Aby tabulka zůstala blesková i u 50 000 fotek
@@ -1427,15 +1566,6 @@ class FotoTridicApp(tk.Tk):
             if flt == "skip" and a.kind not in ("skip", "in_place"):
                 continue
 
-            if shown >= max_rows:
-                self.tree.insert(
-                    "",
-                    "end",
-                    values=("…", f"Zobrazeno prvních {max_rows} položek (pro celý seznam použij Export CSV)", "", "", "", ""),
-                    tags=("skip",),
-                )
-                break
-
             typ_label, tag = self._format_kind(a)
             src_rel = format_source_rel(a.source, plan.config.source_dirs)
 
@@ -1447,16 +1577,95 @@ class FotoTridicApp(tk.Tk):
             else:
                 dst_rel = "—"
 
+            if query:
+                hay = f"{src_rel} {dst_rel} {a.location_label} {a.reason} {a.date_source}".lower()
+                if query not in hay:
+                    continue
+
+            if shown >= max_rows:
+                self.tree.insert(
+                    "",
+                    "end",
+                    values=("…", f"Zobrazeno prvních {max_rows} položek (pro celý seznam použij Export CSV)", "", "", "", ""),
+                    tags=("skip",),
+                )
+                break
+
             dt_str = a.capture_dt.strftime("%Y-%m-%d %H:%M") if a.capture_dt else "—"
             dt_col = "—" if a.kind == "other" else f"{dt_str} ({a.date_source})"
 
-            self.tree.insert(
+            iid = self.tree.insert(
                 "",
                 "end",
                 values=(typ_label, src_rel, dst_rel, dt_col, a.location_label or "—", a.reason),
                 tags=(tag,),
             )
+            self._row_action_by_iid[iid] = a
             shown += 1
+
+    def _resolve_existing_action_path(self, act: PlannedAction) -> Optional[Path]:
+        """Vrátí aktuálně existující cestu k souboru (zdroj před přesunem, nebo cíl po přesunu)."""
+        if act.source.exists():
+            return act.source
+        if act.destination and act.destination.exists():
+            return act.destination
+        return None
+
+    def _on_preview_row_selected(self, _event=None) -> None:
+        sel = self.tree.selection()
+        if not sel:
+            return
+        act = self._row_action_by_iid.get(sel[0])
+        if act is None:
+            return
+        self._selected_preview_action = act
+        real_p = self._resolve_existing_action_path(act)
+
+        has_file = real_p is not None
+        self.btn_insp_open.configure(state="normal" if has_file else "disabled")
+        self.btn_insp_dir.configure(state="normal" if has_file else "disabled")
+
+        dt_txt = act.capture_dt.strftime("%d.%m.%Y %H:%M:%S") if act.capture_dt else "Neznámé"
+        dst_txt = str(act.destination.name) if act.destination else "(přeskočeno)"
+        info = (
+            f"Soubor: {act.source.name}\n"
+            f"Velikost: {format_file_size(act.file_size)}\n"
+            f"Datum: {dt_txt} ({act.date_source})\n"
+            f"Cíl: {dst_txt}\n"
+            f"Stav: {act.reason}"
+        )
+        self.lbl_insp_meta.configure(text=info)
+
+        if real_p is not None:
+            thumb = render_thumbnail(real_p, max_size=(225, 175))
+            if thumb is not None:
+                self._preview_thumb_ref = ImageTk.PhotoImage(thumb)
+                self.lbl_insp_img.configure(image=self._preview_thumb_ref, text="")
+                return
+        self._preview_thumb_ref = None
+        self.lbl_insp_img.configure(image="", text=f"[{act.source.suffix.upper() or 'Soubor'}]\nNáhled není k dispozici")
+
+    def _open_selected_preview_file(self) -> None:
+        act = self._selected_preview_action
+        if not act:
+            return
+        real_p = self._resolve_existing_action_path(act)
+        if real_p is not None:
+            try:
+                os.startfile(str(real_p))
+            except OSError:
+                pass
+
+    def _open_selected_preview_dir(self) -> None:
+        act = self._selected_preview_action
+        if not act:
+            return
+        real_p = self._resolve_existing_action_path(act)
+        if real_p is not None and real_p.parent.exists():
+            try:
+                os.startfile(str(real_p.parent))
+            except OSError:
+                pass
 
     @staticmethod
     def _format_kind(a: PlannedAction) -> tuple:
@@ -1543,11 +1752,11 @@ class FotoTridicApp(tk.Tk):
             "scan_existing": self.var_scan_existing.get(),
             "skip_already_in_dest": self.var_skip_already_in_dest.get(),
             "primary_mode": self.var_primary_mode.get(),
-            "time_format": self._time_label_to_key.get(self.var_time_format_label.get(), "Y/YM"),
+            "time_format": self._time_label_to_key.get(self.var_time_format_label.get(), "Y/M"),
             "location_format": self._loc_label_to_key.get(self.var_location_format_label.get(), "country/city"),
             "no_gps": self._no_gps_label_to_key.get(self.var_no_gps_label.get(), "folder"),
             "rename_mode": self._rename_label_to_key.get(self.var_rename_label.get(), "keep"),
-            "album_mode": self._album_label_to_key.get(self.var_album_label.get(), "subfolder"),
+            "album_mode": self._album_label_to_key.get(self.var_album_label.get(), "ignore"),
             "mtime_fallback": self.var_mtime_fallback.get(),
             "skip_small": self.var_skip_small.get(),
             "pair_sidecars": self.var_pair_sidecars.get(),
@@ -1590,7 +1799,7 @@ class FotoTridicApp(tk.Tk):
         self.var_skip_already_in_dest.set(bool(data.get("skip_already_in_dest", True)))
         self.var_primary_mode.set(data.get("primary_mode", "time"))
 
-        tf = data.get("time_format", "Y/YM")
+        tf = data.get("time_format", "Y/M")
         if tf in TIME_FORMAT_LABELS:
             self.var_time_format_label.set(TIME_FORMAT_LABELS[tf])
         lf = data.get("location_format", "country/city")
@@ -1602,7 +1811,7 @@ class FotoTridicApp(tk.Tk):
         rm = data.get("rename_mode", "keep")
         if rm in RENAME_MODE_LABELS:
             self.var_rename_label.set(RENAME_MODE_LABELS[rm])
-        am = data.get("album_mode", "subfolder")
+        am = data.get("album_mode", "ignore")
         if am in ALBUM_MODE_LABELS:
             self.var_album_label.set(ALBUM_MODE_LABELS[am])
 

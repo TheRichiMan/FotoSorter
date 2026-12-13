@@ -1012,6 +1012,103 @@ class FotoTridicTests(unittest.TestCase):
         self.assertEqual(eta_c, "zbývá cca 2 s")
         self.assertEqual(spd_c, "25 soub./s")
 
+    def test_year_month_direct_takeout_json_raw_video_and_camera(self) -> None:
+        import json
+
+        # 1) Přímá struktura Rok \ Měsíc \ rovnou fotky (Y/M -> 2024\05\foto.jpg a Y/M_cz -> 2024\Květen\foto.jpg)
+        _make_photo(
+            self.src / "Svatba" / "IMG_99.jpg",
+            pattern="stripes",
+            dt_str="2024:05:14 15:30:00",
+            camera_make="Canon",
+            camera_model="Canon EOS R6",
+        )
+        dst_ym = self.tmp / "cil_ym_direct"
+        cfg_ym = SortConfig(
+            source_dir=self.src,
+            dest_dir=dst_ym,
+            primary_mode="time",
+            time_format="Y/M",
+            album_mode="ignore",
+            operation="copy",
+        )
+        execute_sort_plan(build_sort_plan(cfg_ym))
+        self.assertTrue((dst_ym / "2024" / "05" / "IMG_99.jpg").exists())
+        self.assertFalse((dst_ym / "2024" / "05" / "Svatba").exists())
+
+        dst_ym_cz = self.tmp / "cil_ym_cz"
+        execute_sort_plan(
+            build_sort_plan(
+                SortConfig(
+                    source_dir=self.src,
+                    dest_dir=dst_ym_cz,
+                    primary_mode="time",
+                    time_format="Y/M_cz",
+                    album_mode="ignore",
+                    operation="copy",
+                )
+            )
+        )
+        self.assertTrue((dst_ym_cz / "2024" / "Květen" / "IMG_99.jpg").exists())
+
+        # 2) Google Takeout JSON (obnova chybějícího data a GPS souřadnic Prahy) + RAW + Video + Přejmenování s foťákem
+        tk_photo = self.src / "bez_exifu.jpg"
+        _make_photo(tk_photo, pattern="diagonal", dt_str=None, gps=None)
+        # Timestamp 1715693400 = 2024-05-14 UTC/CEST + GPS Praha (50.0755, 14.4378)
+        (self.src / "bez_exifu.jpg.json").write_text(
+            json.dumps(
+                {
+                    "title": "bez_exifu.jpg",
+                    "photoTakenTime": {"timestamp": "1715693400"},
+                    "geoData": {"latitude": 50.0755, "longitude": 14.4378},
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Běžný dokument PDF musí do Ostatní_soubory, zatímco použitý .jpg.json sidecar z Takeoutu ji nezaplevelí!
+        (self.src / "faktura.pdf").write_bytes(b"%PDF-1.4 faktura")
+
+        # RAW soubor (.CR3) a Video (.mp4) ze stejného měsíce
+        raw_file = self.src / "2024-05-14_15-30-00_RAW.CR3"
+        raw_file.write_bytes(b"FAKE_CR3_RAW_CONTENT_12345")
+        vid_file = self.src / "2024-05-14_16-00-00_klip.mp4"
+        vid_file.write_bytes(b"\x00\x00\x00\x18ftypmp42FAKE_VIDEO")
+
+        dst_full = self.tmp / "cil_full_features"
+        cfg_full = SortConfig(
+            source_dir=self.src,
+            dest_dir=dst_full,
+            primary_mode="location_time",
+            location_format="country",
+            time_format="Y/M",
+            no_gps_behavior="date_fallback",
+            album_mode="ignore",
+            rename_mode="date_camera",
+            use_takeout_json=True,
+            separate_raws=True,
+            separate_videos_mode="subfolder",
+            group_by_camera=True,
+            move_other_files=True,
+            operation="copy",
+        )
+        plan_full = build_sort_plan(cfg_full)
+        res_full = execute_sort_plan(plan_full)
+        self.assertEqual(res_full.errors, [])
+
+        # Fotka z Google Takeoutu získala GPS Prahy (Česko) i květen 2024 z .json!
+        tk_matches = list((dst_full / "Česko" / "2024" / "05").glob("*bez_exifu.jpg"))
+        self.assertEqual(len(tk_matches), 1)
+        # Canon fotka má podsložku Canon EOS R6 i název s modelem fotoaparátu
+        self.assertTrue(
+            (dst_full / "2024" / "05" / "Canon EOS R6" / "2024-05-14_15-30-00_Canon-EOS-R6_IMG_99.jpg").exists()
+        )
+        # RAW šel do podsložky RAW a Video do podsložky Videa
+        self.assertTrue((dst_full / "2024" / "05" / "RAW" / "2024-05-14_15-30-00_RAW.CR3").exists())
+        self.assertTrue((dst_full / "2024" / "05" / "Videa" / "2024-05-14_16-00-00_klip.mp4").exists())
+        # PDF šlo do Ostatní_soubory, ale použitý Google Takeout .jpg.json ji nezaplevelil
+        self.assertTrue((dst_full / "Ostatní_soubory" / "faktura.pdf").exists())
+        self.assertFalse((dst_full / "Ostatní_soubory" / "bez_exifu.jpg.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

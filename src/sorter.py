@@ -36,9 +36,11 @@ from .smart_features import (
     classify_screenshot_or_chat,
     cluster_events_by_time_gap,
     detect_burst_extras,
+    extract_and_analyze_single_pass,
 )
 
 _WORKER_THREADS = min(12, max(4, (os.cpu_count() or 4) * 2))
+_COPY_THREADS = min(6, max(2, os.cpu_count() or 4))
 
 if os.name == "nt":
     try:
@@ -169,14 +171,16 @@ CancelCheck = Callable[[], bool]
 UNDO_FILENAME = ".fototridic_posledni_akce.json"
 
 TIME_FORMAT_LABELS: Dict[str, str] = {
-    "Y": "Jen roky  (2024)",
-    "Y/YM": "Rok / Rok-Měsíc  (2024 / 2024-05)",
-    "Y/M_name": "Rok / Měsíc název  (2024 / 05 - Květen)",
-    "YM": "Rok-Měsíc  (2024-05)",
-    "Y/YM/YMD": "Rok / Měsíc / Den  (2024 / 2024-05 / 2024-05-14)",
-    "Y/M/D": "Rok / Měsíc / Den krátce  (2024 / 05 / 14)",
-    "Y/M_name/D": "Rok / Měsíc název / Den  (2024 / 05 - Květen / 14)",
-    "YMD": "Rok-Měsíc-Den  (2024-05-14)",
+    "Y/M": "Rok / Měsíc číslem → rovnou fotky  (2024 \\ 05 \\ foto.jpg)",
+    "Y/M_name": "Rok / Číslo a měsíc → rovnou fotky  (2024 \\ 05 - Květen \\ foto.jpg)",
+    "Y/M_cz": "Rok / Měsíc slovně → rovnou fotky  (2024 \\ Květen \\ foto.jpg)",
+    "Y/YM": "Rok / Rok-Měsíc → rovnou fotky  (2024 \\ 2024-05 \\ foto.jpg)",
+    "Y": "Jen Rok → rovnou fotky  (2024 \\ foto.jpg)",
+    "YM": "Jen Rok-Měsíc → rovnou fotky  (2024-05 \\ foto.jpg)",
+    "Y/M/D": "Rok / Měsíc / Den  (2024 \\ 05 \\ 14 \\ foto.jpg)",
+    "Y/M_name/D": "Rok / Měsíc název / Den  (2024 \\ 05 - Květen \\ 14 \\ foto.jpg)",
+    "Y/YM/YMD": "Rok / Rok-Měsíc / Datum  (2024 \\ 2024-05 \\ 2024-05-14 \\ foto.jpg)",
+    "YMD": "Jen Rok-Měsíc-Den  (2024-05-14 \\ foto.jpg)",
 }
 
 LOCATION_FORMAT_LABELS: Dict[str, str] = {
@@ -197,15 +201,22 @@ PRIMARY_MODE_LABELS: Dict[str, str] = {
 RENAME_MODE_LABELS: Dict[str, str] = {
     "keep": "Zachovat původní název  (IMG_1234.jpg)",
     "date_prefix": "Datum před název  (2024-05-14_15-30-00_IMG_1234.jpg)",
+    "date_camera": "Datum + fotoaparát + název  (2024-05-14_15-30-00_iPhone-15_IMG_1234.jpg)",
     "date_only": "Čistě datum a čas  (2024-05-14_15-30-00.jpg)",
 }
 
 ALBUM_MODE_LABELS: Dict[str, str] = {
-    "subfolder": "Podsložka v roce/měsíci/poloze  (např. 2024\\Svatba\\foto.jpg)",
-    "album_first": "Spešl složka nahoře → pak rok/čas  (např. Svatba\\2024\\foto.jpg)",
+    "ignore": "Rovnou fotky do roku/měsíce (bez podsložek původních složek)",
+    "subfolder": "Podsložka akce v roce/měsíci  (např. 2024\\05\\Svatba\\foto.jpg)",
+    "album_first": "Spešl složka nahoře → pak rok/měsíc  (např. Svatba\\2024\\05\\foto.jpg)",
     "standalone": "Spešl složka samostatně v kořeni  (Svatba\\foto.jpg, běžné do 2024\\…)",
-    "filename_tag": "Štítek před názvem fotky  (např. 2024\\Svatba_foto.jpg)",
-    "ignore": "Ignorovat původní názvy složek  (např. 2024\\foto.jpg)",
+    "filename_tag": "Štítek akce před názvem fotky  (např. 2024\\05\\Svatba_foto.jpg)",
+}
+
+VIDEO_SEPARATE_LABELS: Dict[str, str] = {
+    "none": "Nechat videa společně s fotkami v daném měsíci/roce",
+    "subfolder": "Podsložka Videa uvnitř měsíce/roku  (např. 2024\\05\\Videa\\klip.mp4)",
+    "root": "Samostatná hlavní složka Videa  (např. Videa\\2024\\05\\klip.mp4)",
 }
 
 _DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_")
@@ -260,6 +271,12 @@ class SortConfig:
     burst_window_sec: float = 2.0
     burst_min_photos: int = 3
     burst_folder_name: str = "série"
+    use_takeout_json: bool = True                 # #7 Dočíst chybějící datum a GPS z Google Takeout .json sidecarů
+    separate_videos_mode: str = "none"            # #8 "none" | "subfolder" (2024\05\Videa) | "root" (Videa\2024\05)
+    videos_folder_name: str = "Videa"
+    separate_raws: bool = False                   # #8 Oddělit RAW soubory (.CR2, .CR3, .NEF, .ARW…) do podsložky RAW
+    raws_folder_name: str = "RAW"
+    group_by_camera: bool = False                 # #9 Přidat podsložku podle modelu fotoaparátu/telefonu z EXIFu
 
     def __post_init__(self) -> None:
         if self.source_dirs:
@@ -308,66 +325,113 @@ class SortPlan:
     total_scanned: int = 0
     existing_dest_indexed: int = 0
     cancelled: bool = False
+    _cached_len: int = field(default=-1, init=False, repr=False)
+    _cached_stats: Dict[str, int] = field(default_factory=dict, init=False, repr=False)
+
+    def _stats(self) -> Dict[str, int]:
+        cur_len = len(self.actions)
+        if self._cached_len == cur_len and self._cached_stats:
+            return self._cached_stats
+        st = {
+            "original": 0,
+            "duplicate_exact": 0,
+            "duplicate_visual": 0,
+            "other": 0,
+            "blurry": 0,
+            "corrupt": 0,
+            "burst": 0,
+            "skipped": 0,
+            "already_in_dest": 0,
+            "no_gps": 0,
+            "no_exif": 0,
+            "total_bytes": 0,
+            "others_bytes": 0,
+            "dup_bytes": 0,
+            "sidecars": 0,
+        }
+        for a in self.actions:
+            k = a.kind
+            sz = a.file_size
+            st["total_bytes"] += sz
+            st["sidecars"] += len(a.sidecars)
+            if k in st:
+                st[k] += 1
+            if k in ("duplicate_exact", "duplicate_visual"):
+                st["dup_bytes"] += sz
+            elif k == "other":
+                st["others_bytes"] += sz
+            elif k in ("skip", "in_place"):
+                st["skipped"] += 1
+                if k == "skip" and a.original_ref is not None and "v cíli" in a.reason.lower():
+                    st["already_in_dest"] += 1
+            if k != "other":
+                if not a.location_label:
+                    st["no_gps"] += 1
+                if not a.date_source.startswith(("EXIF", "Video", "Google Takeout")):
+                    st["no_exif"] += 1
+        self._cached_len = cur_len
+        self._cached_stats = st
+        return st
 
     @property
     def originals_count(self) -> int:
-        return sum(1 for a in self.actions if a.kind == "original")
+        return self._stats()["original"]
 
     @property
     def exact_dups_count(self) -> int:
-        return sum(1 for a in self.actions if a.kind == "duplicate_exact")
+        return self._stats()["duplicate_exact"]
 
     @property
     def visual_dups_count(self) -> int:
-        return sum(1 for a in self.actions if a.kind == "duplicate_visual")
+        return self._stats()["duplicate_visual"]
 
     @property
     def others_count(self) -> int:
-        return sum(1 for a in self.actions if a.kind == "other")
+        return self._stats()["other"]
 
     @property
     def blurry_count(self) -> int:
-        return sum(1 for a in self.actions if a.kind == "blurry")
+        return self._stats()["blurry"]
 
     @property
     def corrupt_count(self) -> int:
-        return sum(1 for a in self.actions if a.kind == "corrupt")
+        return self._stats()["corrupt"]
 
     @property
     def burst_count(self) -> int:
-        return sum(1 for a in self.actions if a.kind == "burst")
+        return self._stats()["burst"]
 
     @property
     def others_bytes(self) -> int:
-        return sum(a.file_size for a in self.actions if a.kind == "other")
+        return self._stats()["others_bytes"]
 
     @property
     def skipped_count(self) -> int:
-        return sum(1 for a in self.actions if a.kind in ("skip", "in_place"))
+        return self._stats()["skipped"]
 
     @property
     def already_in_dest_count(self) -> int:
-        return sum(1 for a in self.actions if a.kind == "skip" and a.original_ref is not None and "v cíli" in a.reason.lower())
+        return self._stats()["already_in_dest"]
 
     @property
     def no_gps_count(self) -> int:
-        return sum(1 for a in self.actions if a.kind != "other" and not a.location_label)
+        return self._stats()["no_gps"]
 
     @property
     def no_exif_date_count(self) -> int:
-        return sum(1 for a in self.actions if a.kind != "other" and a.date_source not in ("EXIF", "Video"))
+        return self._stats()["no_exif"]
 
     @property
     def total_bytes(self) -> int:
-        return sum(a.file_size for a in self.actions)
+        return self._stats()["total_bytes"]
 
     @property
     def duplicates_bytes(self) -> int:
-        return sum(a.file_size for a in self.actions if a.kind in ("duplicate_exact", "duplicate_visual"))
+        return self._stats()["dup_bytes"]
 
     @property
     def sidecars_count(self) -> int:
-        return sum(len(a.sidecars) for a in self.actions)
+        return self._stats()["sidecars"]
 
     @property
     def required_copy_bytes(self) -> int:
@@ -485,8 +549,9 @@ def format_target_filename(
     dt: Optional[datetime],
     rename_mode: str,
     album_tag: Optional[str] = None,
+    camera_label: str = "",
 ) -> str:
-    """Volitelně přejmenuje soubor podle data pořízení a/nebo přidá štítek specifické složky."""
+    """Volitelně přejmenuje soubor podle data pořízení, modelu fotoaparátu a/nebo přidá štítek specifické složky."""
     clean_tag = sanitize_folder_name(album_tag, "") if album_tag else ""
     base_name = original_name
 
@@ -503,6 +568,13 @@ def format_target_filename(
     suffix = Path(base_name).suffix
     if rename_mode == "date_only":
         return f"{stamp}{suffix}"
+    if rename_mode == "date_camera":
+        cam_clean = re.sub(r"\s+", "-", sanitize_folder_name(camera_label, "")).strip("-_")
+        if _DATE_PREFIX_RE.match(original_name):
+            return base_name
+        if cam_clean and cam_clean.lower() not in base_name.lower():
+            return f"{stamp}_{cam_clean}_{base_name}"
+        return f"{stamp}_{base_name}"
     if rename_mode == "date_prefix":
         if _DATE_PREFIX_RE.match(original_name):
             return base_name
@@ -533,10 +605,15 @@ def format_time_parts(dt: Optional[datetime], time_format: str) -> Tuple[str, ..
     y = f"{dt.year:04d}"
     m = f"{dt.month:02d}"
     d = f"{dt.day:02d}"
-    m_name = f"{m} - {MONTHS_CZ.get(dt.month, m)}"
+    m_cz = MONTHS_CZ.get(dt.month, m)
+    m_name = f"{m} - {m_cz}"
 
     if time_format == "Y":
         return (y,)
+    if time_format == "Y/M":
+        return (y, m)
+    if time_format == "Y/M_cz":
+        return (y, m_cz)
     if time_format == "Y/YM":
         return (y, f"{y}-{m}")
     if time_format == "Y/M_name":
@@ -551,7 +628,7 @@ def format_time_parts(dt: Optional[datetime], time_format: str) -> Tuple[str, ..
         return (y, m_name, d)
     if time_format == "YMD":
         return (f"{y}-{m}-{d}",)
-    return (y, f"{y}-{m}")
+    return (y, m)
 
 
 def compute_relative_folder_parts(
@@ -610,10 +687,18 @@ def preview_example_paths(config: SortConfig) -> Tuple[str, str]:
     sample_loc = OfflineLocation(country="Česko", city="Praha", state="Hlavní město Praha", country_code="CZ")
     sample_album = "Svatba" if config.album_mode != "ignore" else None
     parts = compute_relative_folder_parts(sample_dt, sample_loc, config, album_name=sample_album)
+    if config.group_by_camera:
+        parts = parts + ("iPhone 15",)
     dup_folder = sanitize_folder_name(config.duplicates_folder_name, "duplikáty")
     base = Path(*parts)
     tag_for_file = sample_album if config.album_mode == "filename_tag" else None
-    orig_name = format_target_filename("IMG_1234.jpg", sample_dt, config.rename_mode, album_tag=tag_for_file)
+    orig_name = format_target_filename(
+        "IMG_1234.jpg",
+        sample_dt,
+        config.rename_mode,
+        album_tag=tag_for_file,
+        camera_label="iPhone 15",
+    )
     orig_example = str(base / orig_name)
     if config.duplicate_action == "skip":
         dup_example = "(duplikát bude přeskočen)"
@@ -673,6 +758,57 @@ class _SidecarDirectoryCache:
         return res
 
 
+class _TargetDirCache:
+    """Mezipaměť existujících názvů souborů v cílových složkách (1× os.scandir na složku místo tisíců Path.exists())."""
+
+    def __init__(self) -> None:
+        self._by_dir: Dict[str, Set[str]] = {}
+
+    def has_file(self, folder: Path, filename_lower: str) -> bool:
+        dkey = _norm_key(folder)
+        names = self._by_dir.get(dkey)
+        if names is None:
+            names = set()
+            try:
+                with os.scandir(folder) as it:
+                    for entry in it:
+                        names.add(entry.name.lower())
+            except OSError:
+                pass
+            self._by_dir[dkey] = names
+        return filename_lower in names
+
+
+_TAKEOUT_EDITED_RE = re.compile(r"[-_](?:edited|upraveno|edit)$", re.IGNORECASE)
+
+
+def _lookup_takeout_json_in_map(media_path: Path, json_by_dir: Dict[str, Dict[str, Path]]) -> Optional[Path]:
+    """Najde v O(1) paměťové tabulce Google Takeout .json sidecar patřící k dané fotce/videu (0 diskových dotazů)."""
+    if not json_by_dir:
+        return None
+    bucket = json_by_dir.get(_norm_key(media_path.parent))
+    if not bucket:
+        return None
+    nl = media_path.name.lower()
+    sl = media_path.stem.lower()
+    for cand_name in (f"{nl}.json", f"{nl}.supplemental-metadata.json", f"{sl}.json"):
+        found = bucket.get(cand_name)
+        if found is not None:
+            return found
+    clean_stem = _TAKEOUT_EDITED_RE.sub("", sl)
+    if clean_stem != sl:
+        for cand_name in (f"{clean_stem}{media_path.suffix.lower()}.json", f"{clean_stem}.json"):
+            found = bucket.get(cand_name)
+            if found is not None:
+                return found
+    # Zkrácené názvy v novějším Google Takeoutu (např. IMG_1234.jpg.suppl.json)
+    prefix = f"{nl}.suppl"
+    for k_name, p_val in bucket.items():
+        if k_name.startswith(prefix):
+            return p_val
+    return None
+
+
 def _collect_source_entries(
     root: Path,
     recursive: bool,
@@ -681,6 +817,7 @@ def _collect_source_entries(
     exclude_dir: Optional[Path] = None,
     skip_folder_names_lower: Optional[Set[str]] = None,
     exclude_dirs_keys: Optional[Set[str]] = None,
+    json_by_dir_out: Optional[Dict[str, Dict[str, Path]]] = None,
 ) -> Tuple[List[Tuple[Path, Optional[os.stat_result]]], List[Tuple[Path, Optional[os.stat_result]]]]:
     """Rychlý jednoprůchodový sken přes os.scandir — rovnou vrací i uložený stat (velikost a mtime bez extra syscallů)."""
     media_entries: List[Tuple[Path, Optional[os.stat_result]]] = []
@@ -694,7 +831,8 @@ def _collect_source_entries(
     skip_dirs = skip_folder_names_lower or set()
 
     def _scan_dir(current_dir: str) -> None:
-        if excluded_keys and _norm_key(current_dir) in excluded_keys:
+        cur_key = _norm_key(current_dir)
+        if excluded_keys and cur_key in excluded_keys:
             return
         try:
             with os.scandir(current_dir) as it:
@@ -732,12 +870,15 @@ def _collect_source_entries(
                 except OSError:
                     st = None
                 media_entries.append((Path(entry.path), st))
-            elif collect_others:
-                try:
-                    st = entry.stat(follow_symlinks=False)
-                except OSError:
-                    st = None
-                other_entries.append((Path(entry.path), st))
+            else:
+                if ext == ".json" and json_by_dir_out is not None:
+                    json_by_dir_out.setdefault(cur_key, {})[name_lower] = Path(entry.path)
+                if collect_others:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        st = None
+                    other_entries.append((Path(entry.path), st))
 
         for sd in subdirs:
             _scan_dir(sd)
@@ -793,17 +934,32 @@ def _collect_media_files(
     return [p for p, _ in m_entries]
 
 
-def _reserve_unique_path(folder: Path, filename: str, reserved: Set[str]) -> Path:
-    """Najde bezpečný cílový název souboru bez přepsání existujících souborů."""
+def _reserve_unique_path(
+    folder: Path,
+    filename: str,
+    reserved: Set[str],
+    dir_cache: Optional[_TargetDirCache] = None,
+) -> Path:
+    """Najde bezpečný cílový název souboru bez přepsání existujících souborů (v O(1) přes _TargetDirCache)."""
     stem = Path(filename).stem
     suffix = Path(filename).suffix
-    candidate = folder / filename
+    cand_name = filename
+    candidate = folder / cand_name
     idx = 1
-    while str(candidate).lower() in reserved or candidate.exists():
-        candidate = folder / f"{stem}_{idx}{suffix}"
+    while True:
+        cand_key = str(candidate).lower()
+        if cand_key not in reserved:
+            on_disk = (
+                dir_cache.has_file(folder, cand_name.lower())
+                if dir_cache is not None
+                else candidate.exists()
+            )
+            if not on_disk:
+                reserved.add(cand_key)
+                return candidate
+        cand_name = f"{stem}_{idx}{suffix}"
+        candidate = folder / cand_name
         idx += 1
-    reserved.add(str(candidate).lower())
-    return candidate
 
 
 def _plan_sidecars(
@@ -813,6 +969,7 @@ def _plan_sidecars(
     reserved_paths: Set[str],
     is_move: bool,
     sidecar_cache: Optional[_SidecarDirectoryCache] = None,
+    dir_cache: Optional[_TargetDirCache] = None,
 ) -> List[Tuple[Path, Path]]:
     """Naplánuje párové .xmp/.aae sidecar soubory tak, aby odpovídaly i případně přejmenované fotce."""
     planned: List[Tuple[Path, Path]] = []
@@ -827,7 +984,7 @@ def _plan_sidecars(
             dst_name = f"{media_dst.name}{sc.suffix}"
         else:
             dst_name = f"{media_dst.stem}{sc.suffix}"
-        dst_sc = _reserve_unique_path(media_dst.parent, dst_name, reserved_paths)
+        dst_sc = _reserve_unique_path(media_dst.parent, dst_name, reserved_paths, dir_cache)
         claimed_sidecars.add(sc_key)
         planned.append((sc, dst_sc))
     return planned
@@ -885,6 +1042,8 @@ def build_sort_plan(
     corrupt_folder_name = sanitize_folder_name(config.corrupt_folder_name, "Poškozené")
     blurry_folder_name = sanitize_folder_name(config.blurry_folder_name, "rozmazané")
     burst_folder_name = sanitize_folder_name(config.burst_folder_name, "série")
+    videos_folder_name = sanitize_folder_name(config.videos_folder_name, "Videa")
+    raws_folder_name = sanitize_folder_name(config.raws_folder_name, "RAW")
     dest_key = _norm_key(config.dest_dir)
     multi_sources = len(config.source_dirs) > 1
 
@@ -896,6 +1055,7 @@ def build_sort_plan(
 
     source_entries: List[Tuple[Path, Optional[os.stat_result]]] = []
     other_entries: List[Tuple[Path, Optional[os.stat_result]]] = []
+    json_by_dir: Dict[str, Dict[str, Path]] = {}
     owner_root_by_file: Dict[Path, Path] = {}
     seen_files: Set[str] = set()
     any_same_root = False
@@ -921,6 +1081,7 @@ def build_sort_plan(
             collect_others=config.move_other_files,
             exclude_dir=exclude_dir,
             skip_folder_names_lower=skip_names,
+            json_by_dir_out=json_by_dir if config.use_takeout_json else None,
         )
         for mf, mst in m_list:
             k = _norm_key(mf)
@@ -1006,7 +1167,13 @@ def build_sort_plan(
                             f"Indexuji existující cílovou složku ({done_cnt}/{total_ex})...",
                         )
 
-        sub_aux_names = {blurry_folder_name.lower(), burst_folder_name.lower()}
+        sub_aux_names = {
+            blurry_folder_name.lower(),
+            burst_folder_name.lower(),
+            raws_folder_name.lower(),
+        }
+        if config.separate_videos_mode == "subfolder":
+            sub_aux_names.add(videos_folder_name.lower())
         for i, (ef, est) in enumerate(existing_entries, start=1):
             if cancel_check and cancel_check():
                 plan.cancelled = True
@@ -1057,7 +1224,18 @@ def build_sort_plan(
 
     def _analyze_one(item: Tuple[Path, Optional[os.stat_result]]):
         path, st = item
-        meta_item = extract_metadata(path, use_mtime_fallback=config.use_mtime_fallback, known_stat=st)
+        tk_cand = _lookup_takeout_json_in_map(path, json_by_dir) if config.use_takeout_json else None
+        meta_item, is_bad, sharp_score, dh_val = extract_and_analyze_single_pass(
+            path,
+            use_mtime_fallback=config.use_mtime_fallback,
+            known_stat=st,
+            check_corrupt=need_quality,
+            compute_blur=compute_blur,
+            compute_visual_hash=check_visual,
+            use_takeout_json=config.use_takeout_json,
+            takeout_json_cand=tk_cand,
+            check_disk_for_takeout=False,
+        )
         if has_shift:
             shifted = apply_time_shift(
                 meta_item.capture_dt,
@@ -1069,20 +1247,6 @@ def build_sort_plan(
             if shifted != meta_item.capture_dt:
                 meta_item.capture_dt = shifted
                 meta_item.date_source = f"{meta_item.date_source} (posun)"
-
-        is_bad = False
-        sharp_score: Optional[float] = None
-        dh_val: Optional[int] = None
-
-        if not meta_item.is_video:
-            if need_quality:
-                is_bad, sharp_score, dh_val = analyze_image_fast(
-                    path,
-                    compute_blur=compute_blur,
-                    compute_visual_hash=check_visual,
-                )
-            elif check_visual:
-                dh_val = compute_dhash(path)
 
         partial_val: Optional[str] = None
         if meta_item.file_size > 0 and size_counts.get(meta_item.file_size, 0) > 1:
@@ -1298,7 +1462,7 @@ def build_sort_plan(
         key=lambda m: (
             1 if m.path in corrupt_paths else 0,
             1 if m.path in burst_extra_paths else 0,
-            0 if m.date_source.startswith(("EXIF", "Video")) else 1,
+            0 if m.date_source.startswith(("EXIF", "Video", "Google Takeout")) else 1,
             0 if m.gps is not None else 1,
             -m.pixel_count,
             -sharpness_by_path.get(m.path, 0.0),
@@ -1316,7 +1480,13 @@ def build_sort_plan(
 
     min_bytes = max(0, int(config.min_file_size_kb)) * 1024
     claimed_sidecars: Set[str] = set()
+    claimed_takeout_jsons: Set[str] = set()
+    for m in metas:
+        if m.takeout_json is not None:
+            claimed_takeout_jsons.add(_norm_key(m.takeout_json))
+
     sidecar_cache = _SidecarDirectoryCache() if config.pair_sidecars else None
+    target_dir_cache = _TargetDirCache()
     is_move = config.operation == "move"
     plan_step = 1 if total_src <= 40 else max(10, total_src // 40)
 
@@ -1344,7 +1514,7 @@ def build_sort_plan(
                 config.scan_existing_dest
                 and config.skip_already_in_dest
                 and str(existing_corrupt).lower() not in reserved_paths
-                and existing_corrupt.exists()
+                and target_dir_cache.has_file(corrupt_dir, meta.path.name.lower())
             ):
                 try:
                     if existing_corrupt.stat().st_size == meta.file_size and compute_full_sha256(existing_corrupt) == compute_full_sha256(meta.path):
@@ -1364,7 +1534,7 @@ def build_sort_plan(
                         continue
                 except OSError:
                     pass
-            dest_path = _reserve_unique_path(corrupt_dir, meta.path.name, reserved_paths)
+            dest_path = _reserve_unique_path(corrupt_dir, meta.path.name, reserved_paths, target_dir_cache)
             plan.actions.append(
                 PlannedAction(
                     source=meta.path,
@@ -1476,7 +1646,7 @@ def build_sort_plan(
                 dup_dir = matched_orig.target_folder / dup_folder_name
                 existing_dup_cand = dup_dir / meta.path.name
                 # Ochrana proti nekonečnému množení _1, _2 v podsložce duplikáty při opakovaném spuštění
-                if str(existing_dup_cand).lower() not in reserved_paths and existing_dup_cand.exists():
+                if str(existing_dup_cand).lower() not in reserved_paths and target_dir_cache.has_file(dup_dir, meta.path.name.lower()):
                     try:
                         if existing_dup_cand.stat().st_size == meta.file_size and compute_full_sha256(existing_dup_cand) == compute_full_sha256(meta.path):
                             if config.pair_sidecars and sidecar_cache is not None:
@@ -1499,9 +1669,9 @@ def build_sort_plan(
                     except OSError:
                         pass
 
-                dest_path = _reserve_unique_path(dup_dir, meta.path.name, reserved_paths)
+                dest_path = _reserve_unique_path(dup_dir, meta.path.name, reserved_paths, target_dir_cache)
                 sc_list = (
-                    _plan_sidecars(meta.path, dest_path, claimed_sidecars, reserved_paths, is_move, sidecar_cache)
+                    _plan_sidecars(meta.path, dest_path, claimed_sidecars, reserved_paths, is_move, sidecar_cache, target_dir_cache)
                     if config.pair_sidecars
                     else []
                 )
@@ -1545,6 +1715,16 @@ def build_sort_plan(
                     rel_parts = rel_parts + (sanitize_folder_name(event_cluster, "Událost"),)
                 tag_for_file = None
 
+            # #8 Volitelná hlavní složka Videa nahoře (Videa\2024\05\klip.mp4)
+            if meta.is_video and config.separate_videos_mode == "root":
+                rel_parts = (videos_folder_name,) + rel_parts
+
+            # #9 Volitelná podsložka podle modelu fotoaparátu / telefonu
+            if config.group_by_camera and meta.camera_label:
+                cam_folder = sanitize_folder_name(meta.camera_label, "")
+                if cam_folder and cam_folder.lower() not in {p.lower() for p in rel_parts}:
+                    rel_parts = rel_parts + (cam_folder,)
+
         main_target_folder = config.dest_dir.joinpath(*rel_parts)
         sharp_score = sharpness_by_path.get(meta.path)
         is_blurry = (
@@ -1564,6 +1744,14 @@ def build_sort_plan(
             target_folder = main_target_folder / burst_folder_name
             item_kind = "burst"
             base_reason = "Sériový snímek (vedlejší záběr)"
+        elif meta.is_video and special_cat is None and config.separate_videos_mode == "subfolder":
+            target_folder = main_target_folder / videos_folder_name
+            item_kind = "original"
+            base_reason = "Video (v podsložce Videa)"
+        elif meta.is_raw and special_cat is None and config.separate_raws:
+            target_folder = main_target_folder / raws_folder_name
+            item_kind = "original"
+            base_reason = "RAW snímek (v podsložce RAW)"
         else:
             target_folder = main_target_folder
             item_kind = "original"
@@ -1581,6 +1769,7 @@ def build_sort_plan(
             meta.capture_dt,
             config.rename_mode,
             album_tag=tag_for_file,
+            camera_label=meta.camera_label,
         )
 
         # Pokud třídíme na místě a soubor už přesně v té složce (a se stejným názvem) je, neduplikujme ho
@@ -1615,9 +1804,9 @@ def build_sort_plan(
             )
             continue
 
-        dest_path = _reserve_unique_path(target_folder, target_filename, reserved_paths)
+        dest_path = _reserve_unique_path(target_folder, target_filename, reserved_paths, target_dir_cache)
         sc_list = (
-            _plan_sidecars(meta.path, dest_path, claimed_sidecars, reserved_paths, is_move, sidecar_cache)
+            _plan_sidecars(meta.path, dest_path, claimed_sidecars, reserved_paths, is_move, sidecar_cache, target_dir_cache)
             if config.pair_sidecars
             else []
         )
@@ -1665,8 +1854,11 @@ def build_sort_plan(
                     f"Cíl  →  {other_folder_name}",
                 )
 
-            # Nepřesouvat sidecar soubory, které už patří k roztříděné fotce
-            if _norm_key(of) in claimed_sidecars:
+            # Nepřesouvat sidecar soubory ani již použité Google Takeout .json metadata (při kopírování)
+            of_key = _norm_key(of)
+            if of_key in claimed_sidecars:
+                continue
+            if not is_move and of_key in claimed_takeout_jsons:
                 continue
 
             if ost is not None:
@@ -1692,7 +1884,7 @@ def build_sort_plan(
             existing_other = target_dir / of.name
 
             # Pokud třídíme na místě a ostatní soubor už leží přesně v Ostatní_soubory, necháme ho na místě
-            if _norm_key(of) == _norm_key(existing_other):
+            if of_key == _norm_key(existing_other):
                 reserved_paths.add(str(of).lower())
                 plan.actions.append(
                     PlannedAction(
@@ -1711,11 +1903,12 @@ def build_sort_plan(
 
             # Při slučování (merge) neduplikujeme 100% totožný PDF/DOC soubor jako dokument_1.pdf
             # (kontrolujeme jak cestu s prefixem složky při multi-source, tak přímou cestu v Ostatní_soubory)
-            alt_existing_other = (other_root / rel_parent / of.name) if rel_parent != Path(".") else (other_root / of.name)
+            alt_dir = (other_root / rel_parent) if rel_parent != Path(".") else other_root
+            alt_existing_other = alt_dir / of.name
             if config.scan_existing_dest and config.skip_already_in_dest:
                 matched_existing_other: Optional[Path] = None
-                for cand_other in (existing_other, alt_existing_other):
-                    if str(cand_other).lower() in reserved_paths or not cand_other.exists():
+                for cand_dir, cand_other in ((target_dir, existing_other), (alt_dir, alt_existing_other)):
+                    if str(cand_other).lower() in reserved_paths or not target_dir_cache.has_file(cand_dir, of.name.lower()):
                         continue
                     try:
                         if cand_other.stat().st_size == sz and compute_full_sha256(cand_other) == compute_full_sha256(of):
@@ -1740,7 +1933,7 @@ def build_sort_plan(
                     plan.total_scanned += 1
                     continue
 
-            dest_path = _reserve_unique_path(target_dir, of.name, reserved_paths)
+            dest_path = _reserve_unique_path(target_dir, of.name, reserved_paths, target_dir_cache)
             plan.actions.append(
                 PlannedAction(
                     source=of,
@@ -1764,7 +1957,7 @@ def execute_sort_plan(
     cancel_check: Optional[CancelCheck] = None,
     detail_cb: Optional[DetailProgressCallback] = None,
 ) -> ExecutionResult:
-    """Provede naplánované kopírování nebo přesun a uloží žurnál pro funkci Zpět (Undo)."""
+    """Provede naplánované kopírování nebo přesun (u kopírování vícevláknově přes Win32 CopyFileW) a uloží žurnál Undo."""
     result = ExecutionResult()
     config = plan.config
     actionable = [a for a in plan.actions if a.kind in _ACTIONABLE_KINDS and a.destination]
@@ -1781,6 +1974,19 @@ def execute_sort_plan(
             folder.mkdir(parents=True, exist_ok=True)
             created_dirs.add(dkey)
 
+    # Předvytvoříme všechny unikátní cílové složky naráz (odpadají kontroly mkdir v každém kroku i zámky mezi vlákny)
+    for act in actionable:
+        assert act.destination is not None
+        _ensure_dir(act.destination.parent)
+        if backup_root is not None:
+            try:
+                rel_dir = Path(os.path.abspath(str(act.destination.parent))).relative_to(dest_root_abs)
+                _ensure_dir(backup_root / rel_dir)
+            except ValueError:
+                pass
+        for _, sc_dst in act.sidecars:
+            _ensure_dir(sc_dst.parent)
+
     phase_title = "Přesouvání souborů" if config.operation == "move" else "Kopírování souborů"
     verb = "Přesouvám" if config.operation == "move" else "Kopíruji"
     is_move = config.operation == "move"
@@ -1795,31 +2001,71 @@ def execute_sort_plan(
         "burst": "Sériový snímek",
     }
 
-    def _copy_to_backup(final_dest_file: Path) -> None:
-        if backup_root is None:
-            return
-        try:
-            final_abs = Path(os.path.abspath(str(final_dest_file)))
-            rel = final_abs.relative_to(dest_root_abs)
-            b_target = backup_root / rel
-            if _norm_key(b_target) == _norm_key(final_abs):
-                return
-            _ensure_dir(b_target.parent)
-            _fast_copy_file(str(final_dest_file), str(b_target))
-            backup_files_created.append(str(b_target))
-            result.backups_done += 1
-        except Exception as b_exc:
-            result.errors.append(f"Záloha {final_dest_file.name}: {b_exc}")
-
-    for i, act in enumerate(actionable, start=1):
-        if cancel_check and cancel_check():
-            result.cancelled = True
-            break
-
+    def _process_single_action(act: PlannedAction):
         assert act.destination is not None
-        if i == 1 or i % ui_step == 0 or i == total:
+        local_undo: List[Dict[str, str]] = []
+        local_backups: List[str] = []
+        local_errs: List[str] = []
+        sc_cnt = 0
+        bkp_cnt = 0
+
+        def _backup_one(final_dest_file: Path) -> None:
+            nonlocal bkp_cnt
+            if backup_root is None:
+                return
+            try:
+                final_abs = Path(os.path.abspath(str(final_dest_file)))
+                rel = final_abs.relative_to(dest_root_abs)
+                b_target = backup_root / rel
+                if _norm_key(b_target) == _norm_key(final_abs):
+                    return
+                b_target.parent.mkdir(parents=True, exist_ok=True)
+                _fast_copy_file(str(final_dest_file), str(b_target))
+                local_backups.append(str(b_target))
+                bkp_cnt += 1
+            except Exception as b_exc:
+                local_errs.append(f"Záloha {final_dest_file.name}: {b_exc}")
+
+        try:
+            if is_move:
+                shutil.move(str(act.source), str(act.destination))
+            else:
+                _fast_copy_file(str(act.source), str(act.destination))
+            local_undo.append({"source": str(act.source), "destination": str(act.destination)})
+            _backup_one(act.destination)
+
+            for sc_src, sc_dst in act.sidecars:
+                try:
+                    if not sc_src.exists():
+                        continue
+                    if is_move:
+                        shutil.move(str(sc_src), str(sc_dst))
+                    else:
+                        _fast_copy_file(str(sc_src), str(sc_dst))
+                    local_undo.append({"source": str(sc_src), "destination": str(sc_dst)})
+                    sc_cnt += 1
+                    _backup_one(sc_dst)
+                except Exception as sc_exc:
+                    local_errs.append(f"{sc_src.name}: {sc_exc}")
+            return act, True, sc_cnt, bkp_cnt, local_undo, local_backups, local_errs
+        except Exception as exc:
+            local_errs.append(f"{act.source.name}: {exc}")
+            return act, False, 0, 0, local_undo, local_backups, local_errs
+
+    def _record_completed(
+        idx_done: int,
+        act: PlannedAction,
+        ok: bool,
+        sc_cnt: int,
+        bkp_cnt: int,
+        l_undo: List[Dict[str, str]],
+        l_bkp: List[str],
+        l_err: List[str],
+    ) -> None:
+        assert act.destination is not None
+        if idx_done == 1 or idx_done % ui_step == 0 or idx_done == total:
             if progress_cb:
-                progress_cb(i, max(total, 1), f"{verb} ({i}/{total}): {act.source.name}")
+                progress_cb(idx_done, max(total, 1), f"{verb} ({idx_done}/{total}): {act.source.name}")
             if detail_cb:
                 k_lbl = kind_names.get(act.kind, act.kind)
                 src_rel = format_source_rel(act.source, config.source_dirs)
@@ -1827,20 +2073,17 @@ def execute_sort_plan(
                 b_note = "  (+ 2. kopie do zálohy)" if backup_root is not None else ""
                 detail_cb(
                     phase_title,
-                    i,
+                    idx_done,
                     max(total, 1),
                     f"{src_rel}  [{k_lbl}]",
                     f"{verb} do  →  {dst_rel}{b_note}",
                 )
-
-        try:
-            _ensure_dir(act.destination.parent)
-            if is_move:
-                shutil.move(str(act.source), str(act.destination))
-            else:
-                _fast_copy_file(str(act.source), str(act.destination))
-
-            undo_records.append({"source": str(act.source), "destination": str(act.destination)})
+        undo_records.extend(l_undo)
+        backup_files_created.extend(l_bkp)
+        result.errors.extend(l_err)
+        result.sidecars_done += sc_cnt
+        result.backups_done += bkp_cnt
+        if ok:
             result.processed += 1
             if act.kind == "original":
                 result.originals_done += 1
@@ -1855,25 +2098,26 @@ def execute_sort_plan(
             else:
                 result.duplicates_done += 1
 
-            _copy_to_backup(act.destination)
-
-            # Přesunout/zkopírovat i párové sidecar soubory (.xmp, .aae)
-            for sc_src, sc_dst in act.sidecars:
-                try:
-                    if not sc_src.exists():
-                        continue
-                    _ensure_dir(sc_dst.parent)
-                    if is_move:
-                        shutil.move(str(sc_src), str(sc_dst))
-                    else:
-                        _fast_copy_file(str(sc_src), str(sc_dst))
-                    undo_records.append({"source": str(sc_src), "destination": str(sc_dst)})
-                    result.sidecars_done += 1
-                    _copy_to_backup(sc_dst)
-                except Exception as sc_exc:
-                    result.errors.append(f"{sc_src.name}: {sc_exc}")
-        except Exception as exc:
-            result.errors.append(f"{act.source.name}: {exc}")
+    # U kopírování většího počtu souborů paralelizujeme I/O přes vlákna (na NVMe/SSD výrazně snižuje latenci NTFS operací)
+    if not is_move and total >= 8:
+        with ThreadPoolExecutor(max_workers=_COPY_THREADS) as copy_pool:
+            futs = [copy_pool.submit(_process_single_action, act) for act in actionable]
+            done_i = 0
+            for fut in as_completed(futs):
+                if cancel_check and cancel_check():
+                    copy_pool.shutdown(wait=False, cancel_futures=True)
+                    result.cancelled = True
+                    break
+                act_r, ok_r, sc_r, bkp_r, u_r, b_r, e_r = fut.result()
+                done_i += 1
+                _record_completed(done_i, act_r, ok_r, sc_r, bkp_r, u_r, b_r, e_r)
+    else:
+        for i, act in enumerate(actionable, start=1):
+            if cancel_check and cancel_check():
+                result.cancelled = True
+                break
+            act_r, ok_r, sc_r, bkp_r, u_r, b_r, e_r = _process_single_action(act)
+            _record_completed(i, act_r, ok_r, sc_r, bkp_r, u_r, b_r, e_r)
 
     result.skipped = plan.skipped_count
 
