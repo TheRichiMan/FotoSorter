@@ -1,15 +1,12 @@
-# Virtuální prostředí a cache Pythonu
+# Sestavení Rust / Cargo a přenosné .exe (patří do GitHub Releases, ne do gitu)
+/target/
+/dist/
+/build/
+
+# Starší virtuální prostředí (pokud by zůstalo lokálně)
 .venv/
 venv/
-ENV/
 __pycache__/
-*.py[cod]
-*$py.class
-
-# Sestavení PyInstaller (přenosné .exe patří do GitHub Releases, ne do gitu)
-build/
-dist/
-*.spec
 
 # Lokální uživatelské nastavení a dočasné soubory
 nastaveni.json

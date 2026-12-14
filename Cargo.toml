@@ -1,0 +1,51 @@
+[package]
+name = "FotoTridic"
+version = "2.0.0"
+edition = "2021"
+authors = ["Jiří Boháč <jirula442@centrum.cz>"]
+description = "Vysokovýkonný nativní třídič fotek, videí a duplikátů s GPU prohlížečem pro Windows"
+license = "MIT"
+
+[lib]
+name = "fototridic"
+path = "src/lib.rs"
+
+[[bin]]
+name = "FotoTridic"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
+egui_extras = { version = "0.29", default-features = false }
+rfd = "0.15"
+rayon = "1.10"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif", "tiff", "ico"] }
+zune-jpeg = "0.4"
+kamadak-exif = "0.5.5"
+sha2 = "0.10"
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+regex = "1.11"
+unicode-normalization = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Shell",
+    "Win32_System_Com",
+    "Win32_Graphics_Imaging",
+    "Win32_Graphics_Gdi",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

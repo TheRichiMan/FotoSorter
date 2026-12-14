@@ -1,102 +1,73 @@
-# FotoTřídič — Photo & Media Organizer
+# FotoTřídič 2.0 (Rust + OpenGL GPU)
 
-Desktopová aplikace pro Windows určená k rychlému třídění fotografií, videí a dokumentů podle času, polohy a názvů složek, včetně správy duplikátů — lokálně a bez nutnosti instalovat Python.
-
-> **English summary:** Local Windows desktop photo & media organizer distributed as a standalone portable `.exe` (no Python required). Combines multi-format EXIF/QuickTime binary metadata extraction, local KD-tree reverse geocoding (GeoNames), two-stage `SHA-256` + mathematical `dHash` perceptual deduplication, smart preservation of special event folder names, sidecar (`.xmp`/`.aae`) pairing, non-media folder structure preservation, live file-by-file progress tracking, transactional Undo journal, and a side-by-side duplicate cleaner with native Win32 Recycle Bin integration.
+Vysokovýkonný nativní program v jazyce **Rust** pro Windows 10/11 k bleskovému třídění velkých fotoarchivů, videí, RAW souborů a dokumentů, plynulému slučování nových fotek do existujícího archivu, čištění přesných i vizuálně podobných duplikátů a prohlížení fotek přímo na GPU.
 
 ---
 
-## Stažení a spuštění BEZ Pythonu (Windows 10/11)
+## Hlavní přednosti a funkce
 
-Pro běžné používání na jakémkoliv počítači **nepotřebuješ Python ani nic instalovat**:
-
-1. **[Stáhnout přenosný FotoTridic.exe (nejnovější verze)](https://github.com/TheRichiMan/FotoSorter/releases/latest/download/FotoTridic.exe)** *(nebo sekce **Releases** vpravo na GitHubu)*
-2. Zkopíruj tento jediný soubor `FotoTridic.exe` kamkoliv (na plochu, na flashku nebo na jiný počítač) a **dvakrát klikni**.
-3. Své nastavení (`nastaveni.json`) si ukládá přímo vedle `.exe`, takže si ho přenášíš s sebou.
+- **Extrémní výkon na všech jádrech CPU (`Rayon` + `SIMD` + `Win32`)**
+  - Hlavičkové čtení EXIF/GPS (prvních 256 KB souboru), když není nutná pixelová analýza (**~1 880 fotek/s**).
+  - Přímé dekódování Luma kanálu přes AVX2 SIMD (`zune-jpeg`) a systémové kodeky **Windows Imaging Component (WIC)** pro Apple **HEIC/HEIF** i **RAW** (`.CR2`, `.CR3`, `.NEF`, `.ARW`, `.DNG`, `.ORF`, `.RW2`).
+  - Hardwarově akcelerovaný **SHA-256** (s předfiltrem velikosti a 64KB head+tail) a **64bitový `dHash`** s 9blokovým `O(1)` Multi-Indexem pro okamžité odhalení i zmenšených nebo přeuložených duplikátů.
+  - Paralelní kopírování přímo přes jaderné Win32 `CopyFileW` se zachováním metadat a časových razítek.
+- **Vložená databáze 155 210 světových měst (3D KD-strom)**
+  - Převod GPS souřadnic z EXIFu, MP4/MOV (`©xyz`) nebo Google Takeout `.json` na české názvy zemí a měst v čase `~150 ns` na dotaz přímo z paměti.
+- **Flexibilní struktura složek a 1-klikové šablony**
+  - `Rok \ Měsíc \ fotky` (`2024\05` nebo `2024\Květen` či `2024\05 - Květen`), pouze roky (`2024`), kombinace času a místa (`Čas → Místo`, `Místo → Čas`) i přejmenování souborů podle data, města či fotoaparátu.
+  - Automatické rozpoznání a zachování specifických názvů složek/alb (např. `Dovolená Chorvatsko`, `Svatba`) s odfiltrováním technických složek (`DCIM`, `100APPLE`, `Camera`, `Záloha_Mobil` apod.).
+- **Plynulé slučování do existujícího archivu**
+  - Do již vytříděné cílové složky lze kdykoliv přidávat další dávky fotek — existující soubory se bezpečně přeskočí a zkopírují se pouze nové snímky.
+- **Chytré funkce**
+  - Automatické seskupení bezejmenných fotek do **Událostí** podle časových mezer.
+  - Detekce **sériových snímků (Burst)** s automatickým výběrem nejostřejší fotky (2D Laplacián) a oddělením rozmazaných či poškozených souborů.
+  - Oddělení **Screenshotů** a obrázků z chatů (**WhatsApp, Messenger, Instagram, Telegram…**).
+  - Obnova data a GPS z přiložených **Google Takeout `.json`** souborů, párování **`.xmp` / `.aae`** sidecarů, posun času (Time Shift) a volitelná **2. záložní kopie** na další disk.
+  - Oddělení ostatních souborů mimo fotek a videí (`PDF`, `DOCX`, `ZIP`…) do složky `Ostatní_soubory` se zachováním původní stromové struktury podsložek.
+- **Čistič duplikátů + vestavěný GPU Prohlížeč fotek**
+  - Porovnání Originál vs. Duplikát vedle sebe s klávesovými zkratkami (`D` / `O` / `K`) a bezpečným mazáním do **Koše Windows**.
+  - Vestavěný OpenGL **Prohlížeč fotek** s asynchronním načítáním a LRU cache, plynulým zoomem kolečkem myši přímo pod kurzor, posunem, rotací (`R`), EXIF HUD panelem (`I`) a mazáním do Koše (`Del`).
+- **Živý přehled průběhu, ETA a žurnál pro vrácení zpět (Undo)**
+  - Virtualizovaná tabulka zvládající 100 000+ položek při 60+ FPS, výpočet zbývajícího času (`zbývá cca …`) a rychlosti (`soub./s`), export do CSV (UTF-8 BOM pro Excel) a návrat poslední operace jedním klikem.
 
 ---
 
-## Hlavní funkce a technické řešení
+## Naměřené srovnání výkonu (120× JPEG `1600×1200`)
 
-* **Flexibilní hierarchie třídění a rychlé šablony na 1 kliknutí**
-  * Přímá struktura **Rok \ Měsíc \ rovnou fotky** (`2024\05\foto.jpg`, `2024\05 - Květen\foto.jpg` nebo `2024\Květen\foto.jpg`), **jen roky** (`2024\foto.jpg`), po dnech, podle polohy, nebo kombinace (`Čas → Poloha`, `Poloha → Čas`) včetně jednoklikových předvoleb.
-  * **Chytré zachování specifických („spešl“) názvů složek:** pravidlový filtr automaticky ignoruje technické a obecné složky (`DCIM`, `100APPLE`, `Camera`, `Záloha`, `Mobil`, `WhatsApp Images`, datumové složky) a zachová jen smysluplné názvy akcí (`Svatba`, `Chorvatsko`…) — volitelně jako podsložka, nadřazená složka, samostatně v kořeni nebo štítek v názvu souboru.
-  * **Lokální reverzní geokódování:** převod GPS souřadnic na české názvy zemí a měst pomocí lokálního KD-stromu nad databází GeoNames (~140 000+ měst) s prostorovou keší (~100m mřížka).
-* **Víceúrovňové čtení metadat a obnova Google Takeout (.json)**
-  * Podpora běžných fotek (`JPG`, `PNG`, `WEBP`, `TIFF`, `BMP`, `GIF`), **Apple HEIC/HEIF** (`pillow-heif`), **RAW formátů** (`CR2`, `CR3`, `NEF`, `ARW`, `DNG`, `ORF`, `RW2` přes vlastní binární TIFF/EXIF parser) i **videí** (`MP4`, `MOV`, `M4V`, `3GP` – vlastní binární čtení `mvhd` časového razítka a ISO-6709 `©xyz` GPS atomu).
-  * **Obnova metadat z Google Fotek (Google Takeout `.json`):** automaticky dočte chybějící datum pořízení (`photoTakenTime`) i GPS souřadnice (`geoData`) z párových `.json` / `.supplemental-metadata.json` souborů bez zaplevelení složky ostatních souborů.
-  * Záložní extrakce data z názvů souborů (mobily, snímky obrazovky i WhatsApp `IMG-YYYYMMDD-WA...`) a volitelný filtr období (`Od – Do`).
-* **Dvoustupňová detekce duplikátů (inspirováno nástrojem Czkawka)**
-  * **Přesné duplikáty:** rychlá filtrace `velikost souboru → částečný hash (první a poslední 64 KB) → plný SHA-256` s nulovým rizikem falešné shody.
-  * **Vizuálně shodné kopie (volitelně):** čistě matematický 64bitový rozdílový hash (`dHash` + Hammingova vzdálenost) s víceindexovým `O(1)` vyhledáváním (Multi-Index Hashing podle Dirichletova principu) odhalí zmenšené nebo překomprimované kopie a automaticky zachová nejkvalitnější soubor jako originál.
-  * **Plynulé dotřiďování do již vytříděného archivu (Incremental Merge):** při přidávání nových fotek do již roztříděné cílové složky se nové snímky plynule zařadí do existujících ročních/měsíčních/událostních složek, zatímco dříve vytříděné fotky (např. při opakovaném připojení stejné SD karty nebo telefonu) se automaticky přeskočí bez vytváření zbytečných kopií v `duplikáty/`.
-* **Vysoká rychlost zpracování**
-  * Vícevláknová jednoprůchodová analýza (`ThreadPoolExecutor`), přímé podvzorkování JPEG DCT bloků (`libjpeg draft`), rychlý průchod adresářů přes `os.scandir` s O(1) mezipamětí sidecarů, odložené načítání geokodéru a jaderné kopírování přes Win32 `CopyFileW`.
-* **Chytré funkce (záložka 2. Chytré funkce)**
-  * **Oddělení videí, RAW snímků a podle fotoaparátu:** volitelné směrování videí (`2024\05\Videa\` nebo `Videa\2024\05\`), oddělení RAW souborů (`2024\05\RAW\`) při focení `RAW + JPG`, rozdělení do podsložek podle modelu fotoaparátu/telefonu z EXIFu i přejmenování s názvem zařízení.
-  * **Automatické seskupování událostí a sériových snímků (Burst):** seskupí nepojmenované fotky podle časových mezer do událostí a u rychlých sekvencí snímků ponechá nejostřejší záběr jako hlavní a ostatní odloží do `série/`.
-  * **Oddělení snímků obrazovky a chatů:** automaticky rozpozná `Screenshots` a přeposlané soubory z aplikací `WhatsApp`, `Messenger`, `Telegram`, `Signal` či `Viber` do samostatných složek mimo běžné rodinné fotky.
-  * **Detekce rozmazaných a poškozených fotek:** měření ostrosti hran přes rozptyl 2D Laplaciánu (`numpy`) + kontrola integrity obrazových dat (poškozené soubory jdou do `Poškozené/`, silně rozmazané do `rozmazané/`).
-  * **Oprava posunutého času z foťáku (Time Shift):** posun času pořízení o hodiny/minuty (volitelně omezený jen na vybraný model fotoaparátu v EXIFu, např. `Canon`).
-  * **Výběr více složek naráz, Drag & Drop a dvojitá záloha (3-2-1):** přetažení složek myší přímo z Průzkumníka Windows (`WM_DROPFILES`), hromadné zaškrtávací okno podsložek a volitelný zápis 2. záložní kopie na externí disk v jednom průchodu.
-* **Párování sidecarů a oddělení ostatních souborů**
-  * Automatické párování **sidecar souborů (`.xmp`, `.aae`)** z Lightroomu a iPhonu včetně synchronizovaného přejmenování podle data.
-  * **Ostatní soubory mimo média** (`PDF`, `DOCX`, `XLSX`, `TXT`…) lze automaticky odložit do složky `Ostatní_soubory/` při plném zachování jejich původních nadřazených složek.
-* **Bezpečnost dat, živý inspektor a vizuální správce duplikátů**
-  * Režim **Náhled nanečisto (Dry-run)** s okamžitým textovým vyhledáváním, bočním náhledem vybrané fotky, odhadem zbývajícího času (ETA), exportem do UTF-8 BOM CSV pro Excel a kontrolou volného místa na disku.
-  * Transakční JSON žurnál pro návrat celé operace jedním kliknutím (**Vrátit poslední akci / Undo**).
-  * Záložka **Promazat duplikáty**: boční porovnání náhledů i metadat obou souborů, klávesové zkratky a bezpečné mazání přímo do **Koše Windows** přes nativní Win32 API (`shell32.SHFileOperationW` pomocí `ctypes`).
+| Verze | Režim třídění | Analýza + plán | Kopírování | Celkem | Rychlost | Velikost `.exe` |
+|---|---|---:|---:|---:|---:|---:|
+| Původní Python | Plná analýza (`dHash` + ostrost) | — | — | `5,590 s` | `21 fotek/s` | `69,7 MB` |
+| Optimalizovaný Python | Plná analýza (`dHash` + ostrost) | `0,251 s` | `0,038 s` | `0,289 s` | `415 fotek/s` | `69,7 MB` |
+| **Nativní Rust 2.0** | **Plná analýza (`dHash` + ostrost)** | **`0,097 s`** | **`0,052 s`** | **`0,148 s`** | **`810 fotek/s`** | **`10,8 MB`** |
+| **Nativní Rust 2.0** | **Standardní třídění (EXIF/GPS + SHA-256)** | **`0,028 s`** | **`0,036 s`** | **`0,064 s`** | **`1 884 fotek/s`** | **`10,8 MB`** |
+
+---
+
+## Spuštění a sestavení ze zdrojových kódů
+
+### Hotový přenosný program (`.exe`)
+Stáhni si `FotoTridic.exe` ze sekce **Releases** (nebo ze složky `dist\FotoTridic.exe` po lokálním sestavení) a rovnou ho spusť na Windows 10/11 (64-bit). Nastavení se ukládá přenosně do `nastaveni.json` vedle `.exe`.
+
+### Sestavení z Rustu
+```bat
+cargo test --release
+build_exe.bat
+```
+Výsledný samostatný spustitelný soubor najdeš v `dist\FotoTridic.exe`.
 
 ---
 
 ## Architektura projektu
 
-```text
-FotoSorter/
-├── main.py                  # Vstupní bod aplikace + --self-test režim
-├── src/
-│   ├── gui.py               # Hlavní 4-záložkové Tkinter/ttk rozhraní s živým průběhem
-│   ├── smart_tab.py         # Záložka chytrých funkcí (události, série, ostrost, posun času)
-│   ├── cleaner_tab.py       # Záložka bočního porovnání a čištění duplikátů
-│   ├── sorter.py            # Vícevláknový plánovač třídění, merge, dry-run, Win32 copy a Undo
-│   ├── smart_features.py    # Jednoprůchodová analýza obrazu (DCT, Laplacián, dHash), události a série
-│   ├── metadata.py          # EXIF, HEIC, binární TIFF/RAW a MP4/MOV parser metadat
-│   ├── duplicates.py        # Dvoustupňový SHA-256 index + O(1) Multi-Index 64bit dHash
-│   ├── geocoder.py          # Odloženě načítaný reverzní geokodér s paměťovou keší
-│   ├── albums.py            # Pravidlová detekce specifických vs. technických složek
-│   ├── cleaner.py           # Vícevláknové párování duplikátů a Koš Windows (Win32)
-│   ├── win_dnd.py           # Nativní 64bit Win32 Drag & Drop složek (WM_DROPFILES)
-│   └── countries_cz.py      # Lokalizační tabulky ISO-3166 zemí a měsíců
-├── tests/
-│   └── test_fototridic.py   # Automatizované end-to-end a jednotkové testy
-├── build_icon.py            # Generátor víceúrovňové Windows ikony (.ico)
-└── build_exe.bat            # Lokální sestavení přenosného single-file FotoTridic.exe
-```
-
----
-
-## Vývoj a sestavení ze zdrojového kódu (pro vývojáře)
-
-Pokud chceš upravovat zdrojový kód v Pythonu (3.9+):
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\pip install -r requirements.txt
-.\.venv\Scripts\python main.py
-```
-
-Spuštění testů a lokální sestavení `.exe`:
-
-```powershell
-.\.venv\Scripts\python -m unittest tests/test_fototridic.py -v
-.\.venv\Scripts\pip install pyinstaller
-.\build_exe.bat
-```
-
-*(Při každém `git push` do větve `main` navíc GitHub Actions automaticky spustí testy, zkompiluje čerstvý `FotoTridic.exe` a publikuje ho do sekce **Releases**.)*
-
----
-
-## Licence
-
-Vydáno pod licencí [MIT](LICENSE).
+- `src/main.rs` — vstupní bod aplikace, ikona okna, CLI přepínače `--self-test` a `--benchmark`
+- `src/gui.rs` — 5-záložkové české GPU rozhraní (`eframe` / `egui`), šablony, Drag & Drop, virtualizovaná tabulka
+- `src/viewer.rs` — GPU Prohlížeč fotek s asynchronním dekodérem, LRU cache, zoomem ke kurzoru a EXIF HUDem
+- `src/sorter.rs` — paralelní plánovač a exekutor třídění (`Rayon`), přírůstkové sloučení, ETA, CSV export a Undo žurnál
+- `src/metadata.rs` — extrakce EXIF, GPS, MP4/MOV atomů, Google Takeout `.json` a 2D Laplacián ostrosti
+- `src/duplicates.rs` — SHA-256 (s 64KB předfiltrem) a 64bitový `dHash` s `O(1)` 9blokovým Multi-Indexem
+- `src/geocoder.rs` — komprimovaný binární 3D KD-strom 155 210 měst (`assets/cities_kdtree.zz`) s českými názvy zemí
+- `src/albums.rs` — rozpoznání specifických názvů alb a událostí od technických složek
+- `src/smart_features.rs` — časové shlukování událostí, detekce sérií (Burst), screenshotů/chatů a posun času
+- `src/cleaner.rs` — skener a správce duplikátů s povýšením fotek, správou sidecarů a Košem Windows
+- `src/wic_win32.rs` — nativní Win32 API (`CopyFileW`, `SHFileOperationW`, `GetDiskFreeSpaceExW`) a SIMD/WIC dekodéry
+- `tests/core_tests.rs` — integrační testy všech režimů třídění, slučování, duplikátů, chytrých funkcí a čističe

@@ -1,0 +1,489 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::NaiveDate;
+use fototridic::albums::{extract_specific_album_name, is_generic_folder_name};
+use fototridic::cleaner::{
+    action_delete_duplicate, action_delete_original, action_keep_both, scan_duplicate_pairs,
+};
+use fototridic::geocoder::{OfflineGeocoder, OfflineLocation};
+use fototridic::sorter::{
+    build_relative_folder, export_plan_to_csv, undo_last_run, PhotoSorter, SortConfig,
+};
+use image::{ImageFormat, Rgb, RgbImage};
+
+struct TempTestDir {
+    path: PathBuf,
+}
+
+impl TempTestDir {
+    fn new(name: &str) -> Self {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_tmp")
+            .join(format!("{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create temp test dir");
+        Self { path: base }
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Vytvoří ostrý šachovnicový JPEG (vysoký rozptyl Laplaciánu, unikátní dHash podle `seed`).
+fn write_sharp_jpeg(path: &Path, w: u32, h: u32, seed: u32) {
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p).unwrap();
+    }
+    let mut img = RgbImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let bx = (x / 12).wrapping_add(seed);
+            let by = (y / 12).wrapping_mul(seed.max(1));
+            let hi = ((bx ^ by) & 1) == 0;
+            let r = if hi { 235 } else { 20 };
+            let g = ((x * 3 + seed * 17) % 200) as u8;
+            let b = if hi { 40 } else { 210 };
+            img.put_pixel(x, y, Rgb([r, g, b]));
+        }
+    }
+    img.save_with_format(path, ImageFormat::Jpeg).unwrap();
+}
+
+/// Vytvoří zcela hladký/rozmazaný JPEG (nízký rozptyl Laplaciánu ~ 0).
+fn write_blurry_jpeg(path: &Path, w: u32, h: u32, shade: u8) {
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p).unwrap();
+    }
+    let mut img = RgbImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            img.put_pixel(x, y, Rgb([shade, shade, shade.saturating_add(3)]));
+        }
+    }
+    img.save_with_format(path, ImageFormat::Jpeg).unwrap();
+}
+
+#[test]
+fn test_offline_geocoder_czech_names_and_formats() {
+    let geo = OfflineGeocoder::new();
+
+    let prague = geo.lookup(Some((50.0875, 14.4213))).expect("Prague lookup");
+    assert_eq!(prague.country_code, "CZ");
+    assert!(
+        prague.country.contains("Česk"),
+        "Neočekávaný název země pro CZ: {}",
+        prague.country
+    );
+    assert!(!prague.city.is_empty());
+
+    let paris = geo.lookup(Some((48.8566, 2.3522))).expect("Paris lookup");
+    assert_eq!(paris.country_code, "FR");
+    assert_eq!(paris.country, "Francie");
+
+    let tokyo = geo.lookup(Some((35.6762, 139.6503))).expect("Tokyo lookup");
+    assert_eq!(tokyo.country_code, "JP");
+    assert_eq!(tokyo.country, "Japonsko");
+
+    let loc = OfflineLocation {
+        country: "Česko".to_string(),
+        city: "Praha".to_string(),
+        state: "Hlavní město Praha".to_string(),
+        country_code: "CZ".to_string(),
+    };
+    assert_eq!(loc.format_parts("country/city"), vec!["Česko", "Praha"]);
+    assert_eq!(loc.format_parts("country - city"), vec!["Česko - Praha"]);
+    assert_eq!(loc.format_parts("city"), vec!["Praha"]);
+    assert_eq!(loc.format_parts("country"), vec!["Česko"]);
+}
+
+#[test]
+fn test_time_formats_direct_year_month_and_albums() {
+    let dt = NaiveDate::from_ymd_opt(2024, 5, 18).and_then(|d| d.and_hms_opt(14, 20, 0));
+
+    let mut cfg = SortConfig {
+        primary_mode: "time_only".to_string(),
+        time_format: "Y/M".to_string(),
+        album_mode: "subfolder".to_string(),
+        ..SortConfig::default()
+    };
+
+    // Rok -> Měsíc -> rovnou fotky
+    let rel_plain = build_relative_folder(dt, None, &cfg, None, false, false, "");
+    assert_eq!(rel_plain, PathBuf::from("2024").join("05"));
+
+    // Rok -> Měsíc česky -> rovnou fotky
+    cfg.time_format = "Y/M_cz".to_string();
+    let rel_cz = build_relative_folder(dt, None, &cfg, None, false, false, "");
+    assert_eq!(rel_cz, PathBuf::from("2024").join("Květen"));
+
+    // Jen roky + zachování názvu alba u roku
+    cfg.time_format = "Y".to_string();
+    cfg.album_mode = "year_prefix".to_string();
+    let rel_alb = build_relative_folder(dt, None, &cfg, Some("Dovolená Chorvatsko"), false, false, "");
+    assert_eq!(rel_alb, PathBuf::from("2024 - Dovolená Chorvatsko"));
+}
+
+#[test]
+fn test_specific_album_vs_generic_folder_detection() {
+    assert!(is_generic_folder_name("DCIM"));
+    assert!(is_generic_folder_name("100APPLE"));
+    assert!(is_generic_folder_name("102CANON"));
+    assert!(is_generic_folder_name("Záloha_Mobil"));
+    assert!(is_generic_folder_name("Fotky (2)"));
+    assert!(is_generic_folder_name("2024-05"));
+    assert!(is_generic_folder_name("2024 Květen"));
+
+    assert!(!is_generic_folder_name("Svatba Jana a Petr"));
+    assert!(!is_generic_folder_name("Chorvatsko 2024"));
+
+    let root = Path::new(r"C:\Zdroj");
+    let p1 = Path::new(r"C:\Zdroj\DCIM\100APPLE\IMG_0001.JPG");
+    assert_eq!(extract_specific_album_name(p1, root, false), None);
+
+    let p2 = Path::new(r"C:\Zdroj\Záloha_Mobil\Dovolená Itálie\DCIM\IMG_0002.JPG");
+    assert_eq!(
+        extract_specific_album_name(p2, root, false),
+        Some("Dovolená Itálie".to_string())
+    );
+}
+
+#[test]
+fn test_exact_and_visual_duplicates_and_csv_export() {
+    let tmp = TempTestDir::new("dups_visual");
+    let src = tmp.path.join("src");
+    let dst = tmp.path.join("dst");
+
+    let hi_res = src.join("2024-05-10_12-00-00_high.jpg");
+    write_sharp_jpeg(&hi_res, 800, 600, 3);
+
+    // Přesná binární kopie
+    let exact_dup = src.join("kopie").join("2024-05-10_12-00-00_copy.jpg");
+    fs::create_dir_all(exact_dup.parent().unwrap()).unwrap();
+    fs::copy(&hi_res, &exact_dup).unwrap();
+
+    // Zmenšený vizuální duplikát stejného vzoru (nižší rozlišení)
+    let orig_img = image::open(&hi_res).unwrap();
+    let small_img = orig_img.resize_exact(400, 300, image::imageops::FilterType::Triangle);
+    let vis_dup = src.join("2024-05-10_12-00-00_resized.jpg");
+    small_img.save_with_format(&vis_dup, ImageFormat::Jpeg).unwrap();
+
+    // Odlišná fotka
+    let other_photo = src.join("2024-06-15_09-30-00_unique.jpg");
+    write_sharp_jpeg(&other_photo, 640, 480, 99);
+
+    let cfg = SortConfig {
+        source_dirs: vec![src],
+        dest_dir: dst.clone(),
+        primary_mode: "time_only".to_string(),
+        time_format: "Y/M".to_string(),
+        duplicate_detection: "exact_and_visual".to_string(),
+        duplicate_action: "subfolder".to_string(),
+        operation: "copy".to_string(),
+        ..SortConfig::default()
+    };
+
+    let sorter = PhotoSorter::new(cfg);
+    let (mut plan, mut stats) = sorter.build_plan(None, None);
+    sorter.execute_plan(&mut plan, &mut stats, None, None);
+
+    assert_eq!(stats.originals_count, 2);
+    assert_eq!(stats.duplicates_exact, 1);
+    assert_eq!(stats.duplicates_visual, 1);
+    assert_eq!(stats.processed_ok, 4);
+
+    // Nejkvalitnější originál (800x600) skončil v hlavní složce 2024\05
+    assert!(dst.join("2024").join("05").join("2024-05-10_12-00-00_high.jpg").exists());
+    // Oba duplikáty skončily v 2024\05\duplikáty
+    let dup_dir = dst.join("2024").join("05").join("duplikáty");
+    assert!(dup_dir.join("2024-05-10_12-00-00_copy.jpg").exists());
+    assert!(dup_dir.join("2024-05-10_12-00-00_resized.jpg").exists());
+
+    let csv_p = tmp.path.join("export.csv");
+    export_plan_to_csv(&plan, &dst, &csv_p).unwrap();
+    let csv_bytes = fs::read(&csv_p).unwrap();
+    assert_eq!(&csv_bytes[..3], &[0xEF, 0xBB, 0xBF]);
+}
+
+#[test]
+fn test_seamless_incremental_merge_and_inbox_inside_dest() {
+    let tmp = TempTestDir::new("merge_inc");
+    let src1 = tmp.path.join("mobil_kveten");
+    let src2 = tmp.path.join("mobil_cerven");
+    let dst = tmp.path.join("archiv");
+
+    write_sharp_jpeg(&src1.join("2024-05-01_10-00-00_a.jpg"), 320, 240, 11);
+    write_sharp_jpeg(&src1.join("2024-05-02_10-00-00_b.jpg"), 320, 240, 22);
+    fs::create_dir_all(src1.join("Smlouvy")).unwrap();
+    fs::write(src1.join("Smlouvy").join("smlouva1.pdf"), b"PDF-CONTENT-12345").unwrap();
+
+    // 1. běh: vytřídit první složku
+    let cfg1 = SortConfig {
+        source_dirs: vec![src1.clone()],
+        dest_dir: dst.clone(),
+        primary_mode: "time_only".to_string(),
+        time_format: "Y/M".to_string(),
+        album_mode: "ignore".to_string(),
+        ..SortConfig::default()
+    };
+    let s1 = PhotoSorter::new(cfg1);
+    let (mut p1, mut st1) = s1.build_plan(None, None);
+    s1.execute_plan(&mut p1, &mut st1, None, None);
+    assert_eq!(st1.originals_count, 2);
+    assert_eq!(st1.other_planned_count, 1);
+
+    // Připravit 2. složku: 1 překrývající se fotka, 1 nová fotka a stejné PDF
+    fs::create_dir_all(src2.join("Smlouvy")).unwrap();
+    fs::copy(
+        src1.join("2024-05-01_10-00-00_a.jpg"),
+        src2.join("2024-05-01_10-00-00_a.jpg"),
+    )
+    .unwrap();
+    write_sharp_jpeg(&src2.join("2024-06-10_15-00-00_new.jpg"), 320, 240, 77);
+    fs::write(src2.join("Smlouvy").join("smlouva1.pdf"), b"PDF-CONTENT-12345").unwrap();
+
+    // 2. běh: obě složky najednou do již existujícího archivu -> zkopíruje se JEN 1 nová fotka!
+    let cfg2 = SortConfig {
+        source_dirs: vec![src1, src2],
+        dest_dir: dst.clone(),
+        primary_mode: "time_only".to_string(),
+        time_format: "Y/M".to_string(),
+        album_mode: "ignore".to_string(),
+        skip_already_in_dest: true,
+        ..SortConfig::default()
+    };
+    let s2 = PhotoSorter::new(cfg2);
+    let (mut p2, mut st2) = s2.build_plan(None, None);
+    s2.execute_plan(&mut p2, &mut st2, None, None);
+
+    assert_eq!(st2.originals_count, 1);
+    assert_eq!(st2.other_planned_count, 0);
+    assert_eq!(st2.already_in_dest_count, 5);
+    assert!(dst.join("2024").join("06").join("2024-06-10_15-00-00_new.jpg").exists());
+
+    // 3. běh: inbox podsložka přímo uvnitř cílového archivu!
+    let inbox = dst.join("_Ke_zpracovani");
+    write_sharp_jpeg(&inbox.join("2024-07-04_18-00-00_inbox.jpg"), 320, 240, 155);
+    let cfg3 = SortConfig {
+        source_dirs: vec![inbox],
+        dest_dir: dst.clone(),
+        primary_mode: "time_only".to_string(),
+        time_format: "Y/M".to_string(),
+        skip_already_in_dest: true,
+        ..SortConfig::default()
+    };
+    let s3 = PhotoSorter::new(cfg3);
+    let (mut p3, mut st3) = s3.build_plan(None, None);
+    s3.execute_plan(&mut p3, &mut st3, None, None);
+    assert_eq!(st3.originals_count, 1);
+    assert!(dst.join("2024").join("07").join("2024-07-04_18-00-00_inbox.jpg").exists());
+}
+
+#[test]
+fn test_takeout_json_sidecars_video_and_raw_separation() {
+    let tmp = TempTestDir::new("takeout_sidecars");
+    let src = tmp.path.join("takeout");
+    let dst = tmp.path.join("out");
+
+    let photo = src.join("IMG_9999.jpg");
+    write_sharp_jpeg(&photo, 300, 200, 5);
+    // Google Takeout JSON (2023-07-15 UTC + GPS Praha)
+    let tk_json = r#"{
+        "title": "IMG_9999.jpg",
+        "photoTakenTime": { "timestamp": "1689422400" },
+        "geoData": { "latitude": 50.0875, "longitude": 14.4213, "altitude": 200.0 }
+    }"#;
+    fs::write(src.join("IMG_9999.jpg.json"), tk_json).unwrap();
+    // Párový XMP sidecar
+    fs::write(src.join("IMG_9999.xmp"), b"<x:xmpmeta/>").unwrap();
+
+    // Video a RAW
+    fs::write(src.join("2023-07-15_14-00-00_clip.mp4"), b"0000000000000000").unwrap();
+    fs::write(src.join("2023-07-15_14-00-00_raw.cr3"), b"RAWDATA").unwrap();
+
+    let cfg = SortConfig {
+        source_dirs: vec![src],
+        dest_dir: dst.clone(),
+        primary_mode: "time_then_place".to_string(),
+        time_format: "Y/M".to_string(),
+        location_format: "country".to_string(),
+        use_takeout_json: true,
+        pair_sidecars: true,
+        separate_videos_mode: "subfolder".to_string(),
+        separate_raws: true,
+        ..SortConfig::default()
+    };
+
+    let sorter = PhotoSorter::new(cfg);
+    let (mut plan, mut stats) = sorter.build_plan(None, None);
+    sorter.execute_plan(&mut plan, &mut stats, None, None);
+
+    assert_eq!(stats.takeout_matched_count, 1);
+    assert_eq!(stats.sidecars_paired, 1);
+    assert_eq!(stats.videos_separated_count, 1);
+    assert_eq!(stats.raws_separated_count, 1);
+    // Google Takeout JSON se nesmí přesunout jako odpad do Ostatní_soubory
+    assert_eq!(stats.other_planned_count, 0);
+
+    let cz_dir = dst.join("2023").join("07").join("Česko");
+    assert!(cz_dir.join("IMG_9999.jpg").exists());
+    assert!(cz_dir.join("IMG_9999.xmp").exists());
+}
+
+#[test]
+fn test_smart_features_events_bursts_blur_corrupt_screenshots_and_backup() {
+    let tmp = TempTestDir::new("smart_all");
+    let src = tmp.path.join("src");
+    let dst = tmp.path.join("dst");
+    let backup = tmp.path.join("backup");
+
+    // 3 sériové snímky během 1 sekundy (1 ostrý + 2 rozmazané) -> tvoří i událost
+    write_blurry_jpeg(&src.join("2024-08-10_10-00-00_b1.jpg"), 320, 240, 100);
+    write_sharp_jpeg(&src.join("2024-08-10_10-00-01_sharp.jpg"), 320, 240, 42);
+    write_blurry_jpeg(&src.join("2024-08-10_10-00-01_b2.jpg"), 320, 240, 120);
+
+    // Samostatná rozmazaná fotka o 20 minut později (stále stejná událost)
+    write_blurry_jpeg(&src.join("2024-08-10_10-20-00_blurry.jpg"), 320, 240, 150);
+
+    // Screenshot a WhatsApp obrázek
+    write_sharp_jpeg(&src.join("Screenshot_2024-08-10_11-00-00.jpg"), 320, 240, 88);
+    write_sharp_jpeg(&src.join("IMG-20240810-WA0001.jpg"), 320, 240, 89);
+
+    // Poškozený soubor
+    fs::write(src.join("2024-08-10_12-00-00_broken.jpg"), b"NOT_A_VALID_JPEG_DATA").unwrap();
+
+    let cfg = SortConfig {
+        source_dirs: vec![src],
+        dest_dir: dst.clone(),
+        backup_dest_dir: Some(backup.clone()),
+        primary_mode: "time_only".to_string(),
+        time_format: "Y/M".to_string(),
+        duplicate_detection: "exact".to_string(),
+        auto_cluster_events: true,
+        event_gap_hours: 4.0,
+        event_min_photos: 3,
+        separate_bursts: true,
+        burst_window_seconds: 2.0,
+        burst_min_photos: 3,
+        detect_blurry: true,
+        blur_threshold: 50.0,
+        detect_corrupt: true,
+        separate_screenshots_chats: true,
+        ..SortConfig::default()
+    };
+
+    let sorter = PhotoSorter::new(cfg);
+    let (mut plan, mut stats) = sorter.build_plan(None, None);
+    sorter.execute_plan(&mut plan, &mut stats, None, None);
+
+    assert_eq!(stats.events_detected_count, 1);
+    assert_eq!(stats.burst_extras_count, 2);
+    assert_eq!(stats.blurry_count, 1);
+    assert_eq!(stats.screenshots_count, 1);
+    assert_eq!(stats.chats_count, 1);
+    assert_eq!(stats.corrupt_count, 1);
+    assert_eq!(stats.backup_copied_ok, 7);
+
+    let ev_dir = dst.join("2024").join("08").join("Událost 10.08.2024");
+    assert!(ev_dir.join("2024-08-10_10-00-01_sharp.jpg").exists());
+    assert!(ev_dir.join("Série").join("2024-08-10_10-00-00_b1.jpg").exists());
+    assert!(ev_dir.join("Rozmazané").join("2024-08-10_10-20-00_blurry.jpg").exists());
+    assert!(dst.join("Screenshoty").join("2024").join("08").join("Screenshot_2024-08-10_11-00-00.jpg").exists());
+    assert!(dst.join("Zprávy_a_chaty").join("2024").join("08").join("IMG-20240810-WA0001.jpg").exists());
+    assert!(dst.join("Poškozené").join("2024-08-10_12-00-00_broken.jpg").exists());
+    assert!(backup.join("2024").join("08").join("Událost 10.08.2024").join("2024-08-10_10-00-01_sharp.jpg").exists());
+}
+
+#[test]
+fn test_undo_move_restores_original_locations() {
+    let tmp = TempTestDir::new("undo_move");
+    let src = tmp.path.join("src");
+    let dst = tmp.path.join("dst");
+
+    let f1 = src.join("Podslozka").join("2024-05-01_12-00-00_foto.jpg");
+    write_sharp_jpeg(&f1, 240, 180, 19);
+
+    let cfg = SortConfig {
+        source_dirs: vec![src.clone()],
+        dest_dir: dst.clone(),
+        primary_mode: "time_only".to_string(),
+        time_format: "Y/M".to_string(),
+        operation: "move".to_string(),
+        remove_empty_source_dirs: true,
+        ..SortConfig::default()
+    };
+
+    let sorter = PhotoSorter::new(cfg);
+    let (mut plan, mut stats) = sorter.build_plan(None, None);
+    sorter.execute_plan(&mut plan, &mut stats, None, None);
+
+    assert!(!f1.exists());
+    assert!(dst.join("2024").join("05").join("Podslozka").join("2024-05-01_12-00-00_foto.jpg").exists());
+
+    let (restored, errors, _) = undo_last_run(&dst, None);
+    assert_eq!(restored, 1);
+    assert_eq!(errors, 0);
+    assert!(f1.exists());
+}
+
+#[test]
+fn test_duplicate_cleaner_scan_and_promotion_actions() {
+    let tmp = TempTestDir::new("cleaner_ops");
+    let root = tmp.path.join("archiv").join("2024").join("05");
+    let dup_sub = root.join("duplikáty");
+
+    let orig1 = root.join("foto1.jpg");
+    let dup1 = dup_sub.join("foto1_kopie.jpg");
+    write_sharp_jpeg(&orig1, 320, 240, 51);
+    fs::create_dir_all(&dup_sub).unwrap();
+    fs::copy(&orig1, &dup1).unwrap();
+
+    let orig2 = root.join("foto2.jpg");
+    let dup2 = dup_sub.join("foto2_lepsi.jpg");
+    write_sharp_jpeg(&orig2, 320, 240, 52);
+    fs::copy(&orig2, &dup2).unwrap();
+    fs::write(dup_sub.join("foto2_lepsi.xmp"), b"<xmp/>").unwrap();
+
+    let orig3 = root.join("foto3.jpg");
+    let dup3 = dup_sub.join("foto3_alt.jpg");
+    write_sharp_jpeg(&orig3, 320, 240, 53);
+    fs::copy(&orig3, &dup3).unwrap();
+
+    let archive_root = tmp.path.join("archiv");
+    let pairs = scan_duplicate_pairs(
+        &archive_root,
+        "subfolders",
+        "duplikáty",
+        true,
+        5,
+        true,
+        None,
+        None,
+    );
+    assert_eq!(pairs.len(), 3);
+
+    // 1) Smazat duplikát
+    let p1 = pairs.iter().find(|p| p.duplicate_path == dup1).unwrap();
+    action_delete_duplicate(p1, false).unwrap();
+    assert!(!dup1.exists());
+    assert!(orig1.exists());
+
+    // 2) Smazat originál -> duplikát + jeho .xmp sidecar se povýší do hlavní složky!
+    let p2 = pairs.iter().find(|p| p.duplicate_path == dup2).unwrap();
+    action_delete_original(p2, false).unwrap();
+    assert!(!orig2.exists());
+    assert!(!dup2.exists());
+    assert!(root.join("foto2_lepsi.jpg").exists());
+    assert!(root.join("foto2_lepsi.xmp").exists());
+
+    // 3) Ponechat oba -> duplikát se přesune z podsložky duplikáty nahoru a prázdná složka duplikáty zmizí!
+    let p3 = pairs.iter().find(|p| p.duplicate_path == dup3).unwrap();
+    let promoted = action_keep_both(p3).unwrap();
+    assert!(promoted.exists());
+    assert_eq!(promoted.parent(), Some(root.as_path()));
+    assert!(!dup_sub.exists());
+}

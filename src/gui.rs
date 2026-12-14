@@ -1,0 +1,2434 @@
+//! Kompletní 5-záložkové české GPU GUI FotoTřídiče (eframe / egui OpenGL):
+//! 1. Základní nastavení  |  2. Chytré funkce  |  3. Průběh a výsledky  |  4. Promazat duplikáty  |  5. Prohlížeč fotek
+
+use std::collections::{HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::Instant;
+
+use chrono::{NaiveDate, NaiveDateTime};
+use eframe::egui::{
+    self, Color32, ColorImage, FontData, FontDefinitions, FontFamily, RichText, Rounding, Stroke,
+    TextureHandle, TextureOptions, Vec2,
+};
+use egui_extras::{Column, TableBuilder};
+use image::RgbaImage;
+use serde::{Deserialize, Serialize};
+
+use crate::cleaner::{
+    action_delete_duplicate, action_delete_original, action_keep_both, scan_duplicate_pairs,
+    DuplicatePair,
+};
+use crate::duplicates::MatchType;
+use crate::geocoder::OfflineLocation;
+use crate::metadata::{ext_lower, is_photo_ext};
+use crate::smart_features::norm_path_key;
+use crate::sorter::{
+    build_relative_folder, export_plan_to_csv, format_desired_filename, format_eta_cz,
+    parse_user_date, undo_last_run, PhotoSorter, PlannedItem, ProgressInfo, SortConfig, SortStats,
+};
+use crate::viewer::PhotoViewerState;
+use crate::wic_win32::decode_rgba_for_viewer;
+
+const SETTINGS_FILENAME: &str = "nastaveni.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActiveTab {
+    Basic,
+    Smart,
+    Results,
+    Cleaner,
+    Viewer,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct AppSettings {
+    config: SortConfig,
+    date_from_text: String,
+    date_to_text: String,
+    backup_dest_text: String,
+    cleaner_dir_text: String,
+    cleaner_mode: String,
+    cleaner_check_visual: bool,
+    cleaner_visual_threshold: u32,
+    cleaner_use_recycle_bin: bool,
+    dark_mode: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            config: SortConfig::default(),
+            date_from_text: String::new(),
+            date_to_text: String::new(),
+            backup_dest_text: String::new(),
+            cleaner_dir_text: String::new(),
+            cleaner_mode: "subfolders".to_string(),
+            cleaner_check_visual: true,
+            cleaner_visual_threshold: 5,
+            cleaner_use_recycle_bin: true,
+            dark_mode: false,
+        }
+    }
+}
+
+enum WorkerEvent {
+    Progress(ProgressInfo),
+    Log(String),
+    SortFinished {
+        plan: Vec<PlannedItem>,
+        stats: SortStats,
+        dry_run: bool,
+        elapsed_secs: f64,
+        cancelled: bool,
+    },
+    UndoFinished {
+        message: String,
+    },
+    CleanerProgress {
+        current: usize,
+        total: usize,
+        label: String,
+    },
+    CleanerFinished {
+        pairs: Vec<DuplicatePair>,
+        elapsed_secs: f64,
+    },
+}
+
+struct SubfolderPickerModal {
+    parent_dir: PathBuf,
+    entries: Vec<(PathBuf, String, bool)>,
+}
+
+struct ThumbEntry {
+    key: String,
+    texture: TextureHandle,
+    orig_dims: (u32, u32),
+}
+
+struct AsyncThumbCache {
+    entries: VecDeque<ThumbEntry>,
+    pending: HashSet<String>,
+    failed: HashSet<String>,
+    tx: Sender<(PathBuf, egui::Context)>,
+    rx: Receiver<(PathBuf, Option<(RgbaImage, u32, u32)>)>,
+}
+
+impl AsyncThumbCache {
+    fn new() -> Self {
+        let (tx, req_rx) = mpsc::channel::<(PathBuf, egui::Context)>();
+        let (res_tx, rx) = mpsc::channel::<(PathBuf, Option<(RgbaImage, u32, u32)>)>();
+
+        thread::spawn(move || {
+            while let Ok((path, ctx)) = req_rx.recv() {
+                let decoded = decode_rgba_for_viewer(&path, Some(720));
+                let _ = res_tx.send((path, decoded));
+                ctx.request_repaint();
+            }
+        });
+
+        Self {
+            entries: VecDeque::with_capacity(16),
+            pending: HashSet::new(),
+            failed: HashSet::new(),
+            tx,
+            rx,
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        while let Ok((path, res)) = self.rx.try_recv() {
+            let key = norm_path_key(&path);
+            self.pending.remove(&key);
+            if let Some((rgba, ow, oh)) = res {
+                let cimg = ColorImage::from_rgba_unmultiplied(
+                    [rgba.width() as usize, rgba.height() as usize],
+                    rgba.as_raw(),
+                );
+                let tex = ctx.load_texture(format!("thumb:{key}"), cimg, TextureOptions::LINEAR);
+                self.entries.retain(|e| e.key != key);
+                if self.entries.len() >= 16 {
+                    self.entries.pop_front();
+                }
+                self.entries.push_back(ThumbEntry {
+                    key,
+                    texture: tex,
+                    orig_dims: (ow, oh),
+                });
+            } else {
+                self.failed.insert(key);
+            }
+        }
+    }
+
+    fn get_or_request(
+        &mut self,
+        path: &Path,
+        ctx: &egui::Context,
+    ) -> Option<(&TextureHandle, (u32, u32))> {
+        let ext = ext_lower(path);
+        if !is_photo_ext(&ext) {
+            return None;
+        }
+        let key = norm_path_key(path);
+        if !self.pending.contains(&key)
+            && !self.failed.contains(&key)
+            && !self.entries.iter().any(|e| e.key == key)
+        {
+            self.pending.insert(key.clone());
+            let _ = self.tx.send((path.to_path_buf(), ctx.clone()));
+        }
+        self.entries
+            .iter()
+            .find(|e| e.key == key)
+            .map(|e| (&e.texture, e.orig_dims))
+    }
+
+    fn is_failed(&self, path: &Path) -> bool {
+        self.failed.contains(&norm_path_key(path))
+    }
+}
+
+pub struct FotoTridicApp {
+    tab: ActiveTab,
+    settings: AppSettings,
+    dest_dir_text: String,
+
+    // Stav běhu na pozadí
+    is_running: bool,
+    cancel_flag: Arc<AtomicBool>,
+    worker_tx: Sender<WorkerEvent>,
+    worker_rx: Receiver<WorkerEvent>,
+
+    // Živý ukazatel průběhu
+    progress_fraction: f32,
+    progress_headline: String,
+    progress_detail: String,
+    progress_eta_speed: String,
+
+    // Výsledky třídění (záložka 3)
+    plan: Vec<PlannedItem>,
+    stats: SortStats,
+    results_filter: String,
+    results_search: String,
+    filtered_indices: Vec<usize>,
+    filter_dirty: bool,
+    selected_plan_idx: Option<usize>,
+    logs: Vec<String>,
+    show_logs: bool,
+
+    // Čistič duplikátů (záložka 4)
+    cleaner_pairs: Vec<DuplicatePair>,
+    cleaner_idx: usize,
+    cleaner_status: String,
+
+    // GPU Prohlížeč fotek (záložka 5)
+    viewer: PhotoViewerState,
+
+    // Modální dialog pro hromadný výběr podsložek + cache náhledů
+    subfolder_modal: Option<SubfolderPickerModal>,
+    thumbs: AsyncThumbCache,
+    status_banner: Option<(String, bool)>,
+}
+
+impl FotoTridicApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        configure_czech_fonts(&cc.egui_ctx);
+        thread::spawn(|| {
+            let _ = crate::geocoder::OfflineGeocoder::new().lookup(Some((50.0875, 14.4213)));
+        });
+
+        let settings = load_settings_from_disk();
+        apply_visual_theme(&cc.egui_ctx, settings.dark_mode);
+
+        let dest_dir_text = settings.config.dest_dir.to_string_lossy().to_string();
+        let (worker_tx, worker_rx) = mpsc::channel();
+
+        Self {
+            tab: ActiveTab::Basic,
+            settings,
+            dest_dir_text,
+            is_running: false,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            worker_tx,
+            worker_rx,
+            progress_fraction: 0.0,
+            progress_headline: "Připraveno".to_string(),
+            progress_detail: "Vyberte zdrojové složky a cílovou složku.".to_string(),
+            progress_eta_speed: String::new(),
+            plan: Vec::new(),
+            stats: SortStats::default(),
+            results_filter: "all".to_string(),
+            results_search: String::new(),
+            filtered_indices: Vec::new(),
+            filter_dirty: true,
+            selected_plan_idx: None,
+            logs: Vec::new(),
+            show_logs: false,
+            cleaner_pairs: Vec::new(),
+            cleaner_idx: 0,
+            cleaner_status: String::new(),
+            viewer: PhotoViewerState::new(),
+            subfolder_modal: None,
+            thumbs: AsyncThumbCache::new(),
+            status_banner: None,
+        }
+    }
+
+    fn settings_file_path() -> PathBuf {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(SETTINGS_FILENAME)))
+            .unwrap_or_else(|| PathBuf::from(SETTINGS_FILENAME))
+    }
+
+    fn sync_text_fields_into_config(&mut self) -> Result<(), String> {
+        self.settings.config.dest_dir = PathBuf::from(self.dest_dir_text.trim());
+        let btxt = self.settings.backup_dest_text.trim();
+        self.settings.config.backup_dest_dir = if btxt.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(btxt))
+        };
+        self.settings.config.date_from = parse_user_date(&self.settings.date_from_text)?;
+        self.settings.config.date_to = parse_user_date(&self.settings.date_to_text)?;
+        if let (Some(df), Some(dt)) = (self.settings.config.date_from, self.settings.config.date_to)
+        {
+            if df > dt {
+                return Err("Datum „Od“ nesmí být novější než datum „Do“.".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn save_settings(&mut self) {
+        let _ = self.sync_text_fields_into_config();
+        if let Ok(json) = serde_json::to_string_pretty(&self.settings) {
+            let _ = fs::write(Self::settings_file_path(), json);
+        }
+    }
+
+    fn add_source_folder(&mut self, dir: PathBuf) {
+        if !dir.exists() || !dir.is_dir() {
+            return;
+        }
+        let key = norm_path_key(&dir);
+        if !self
+            .settings
+            .config
+            .source_dirs
+            .iter()
+            .any(|p| norm_path_key(p) == key)
+        {
+            self.settings.config.source_dirs.push(dir);
+        }
+    }
+
+    fn open_subfolder_picker(&mut self) {
+        let Some(parent) = rfd::FileDialog::new()
+            .set_title("Vyberte nadřazenou složku, jejíž podsložky chcete vybrat")
+            .pick_folder()
+        else {
+            return;
+        };
+        let mut entries = Vec::new();
+        if let Ok(rd) = fs::read_dir(&parent) {
+            for e in rd.flatten() {
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    let p = e.path();
+                    let name = e.file_name().to_string_lossy().to_string();
+                    entries.push((p, name, true));
+                }
+            }
+        }
+        entries.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        if entries.is_empty() {
+            self.add_source_folder(parent);
+            self.status_banner = Some((
+                "Vybraná složka nemá žádné podsložky — byla přidána přímo.".to_string(),
+                false,
+            ));
+        } else {
+            self.subfolder_modal = Some(SubfolderPickerModal {
+                parent_dir: parent,
+                entries,
+            });
+        }
+    }
+
+    fn start_sorting(&mut self, dry_run: bool, ctx: &egui::Context) {
+        if self.is_running {
+            return;
+        }
+        if let Err(msg) = self.sync_text_fields_into_config() {
+            self.status_banner = Some((msg, true));
+            return;
+        }
+        let sources = self.settings.config.normalized_sources();
+        if sources.is_empty() {
+            self.status_banner = Some(("Vyberte alespoň jednu zdrojovou složku.".to_string(), true));
+            return;
+        }
+        if self.settings.config.dest_dir.as_os_str().is_empty() {
+            self.status_banner = Some(("Vyberte cílovou složku pro vytříděné fotky.".to_string(), true));
+            return;
+        }
+        self.save_settings();
+
+        let mut cfg = self.settings.config.clone();
+        cfg.dry_run = dry_run;
+
+        self.is_running = true;
+        self.status_banner = None;
+        self.logs.clear();
+        self.progress_fraction = 0.0;
+        self.progress_headline = if dry_run {
+            "Připravuji náhled nanečisto…".to_string()
+        } else {
+            "Spouštím třídění…".to_string()
+        };
+        self.progress_detail.clear();
+        self.progress_eta_speed.clear();
+        self.tab = ActiveTab::Results;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = cancel.clone();
+        let tx = self.worker_tx.clone();
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            let mut sorter = PhotoSorter::new(cfg);
+            sorter.cancel_requested = cancel.clone();
+
+            let tx_p = tx.clone();
+            let ctx_p = ctx_clone.clone();
+            let progress_cb = move |info: ProgressInfo| {
+                let _ = tx_p.send(WorkerEvent::Progress(info));
+                ctx_p.request_repaint();
+            };
+
+            let tx_l = tx.clone();
+            let ctx_l = ctx_clone.clone();
+            let log_cb = move |msg: String| {
+                let _ = tx_l.send(WorkerEvent::Log(msg));
+                ctx_l.request_repaint();
+            };
+
+            let (mut plan, mut stats) = sorter.build_plan(Some(&progress_cb), Some(&log_cb));
+            if !dry_run && !cancel.load(Ordering::Relaxed) {
+                sorter.execute_plan(&mut plan, &mut stats, Some(&progress_cb), Some(&log_cb));
+            }
+
+            let elapsed = t0.elapsed().as_secs_f64();
+            let cancelled = cancel.load(Ordering::Relaxed);
+            let _ = tx.send(WorkerEvent::SortFinished {
+                plan,
+                stats,
+                dry_run,
+                elapsed_secs: elapsed,
+                cancelled,
+            });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_undo(&mut self, ctx: &egui::Context) {
+        if self.is_running {
+            return;
+        }
+        let _ = self.sync_text_fields_into_config();
+        let dest = self.settings.config.dest_dir.clone();
+        if dest.as_os_str().is_empty() || !dest.exists() {
+            self.status_banner = Some(("Cílová složka neexistuje.".to_string(), true));
+            return;
+        }
+
+        self.is_running = true;
+        self.progress_fraction = 0.5;
+        self.progress_headline = "Vracím poslední akci…".to_string();
+        self.progress_detail = dest.to_string_lossy().to_string();
+        self.progress_eta_speed.clear();
+
+        let tx = self.worker_tx.clone();
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let tx_l = tx.clone();
+            let log_cb = move |msg: String| {
+                let _ = tx_l.send(WorkerEvent::Log(msg));
+            };
+            let (_, _, message) = undo_last_run(&dest, Some(&log_cb));
+            let _ = tx.send(WorkerEvent::UndoFinished { message });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_cleaner_scan(&mut self, ctx: &egui::Context) {
+        if self.is_running {
+            return;
+        }
+        let target_str = if self.settings.cleaner_dir_text.trim().is_empty() {
+            self.dest_dir_text.trim().to_string()
+        } else {
+            self.settings.cleaner_dir_text.trim().to_string()
+        };
+        if target_str.is_empty() {
+            self.cleaner_status = "Vyberte složku ke kontrole duplikátů.".to_string();
+            return;
+        }
+        let root_dir = PathBuf::from(&target_str);
+        if !root_dir.exists() {
+            self.cleaner_status = format!("Složka neexistuje: {}", root_dir.display());
+            return;
+        }
+        self.settings.cleaner_dir_text = target_str;
+        self.save_settings();
+
+        self.is_running = true;
+        self.cleaner_pairs.clear();
+        self.cleaner_idx = 0;
+        self.cleaner_status = "Hledám duplikáty…".to_string();
+        self.progress_fraction = 0.0;
+        self.progress_headline = "Skenování duplikátů…".to_string();
+        self.progress_eta_speed.clear();
+
+        let mode = self.settings.cleaner_mode.clone();
+        let dup_folder = self.settings.config.duplicates_folder_name.clone();
+        let check_vis = self.settings.cleaner_check_visual;
+        let vis_th = self.settings.cleaner_visual_threshold;
+        let inc_vid = self.settings.config.include_videos;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = cancel.clone();
+        let tx = self.worker_tx.clone();
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            let tx_p = tx.clone();
+            let ctx_p = ctx_clone.clone();
+            let prog_cb = move |cur: usize, tot: usize, lbl: &str| {
+                let _ = tx_p.send(WorkerEvent::CleanerProgress {
+                    current: cur,
+                    total: tot,
+                    label: lbl.to_string(),
+                });
+                ctx_p.request_repaint();
+            };
+
+            let pairs = scan_duplicate_pairs(
+                &root_dir,
+                &mode,
+                &dup_folder,
+                check_vis,
+                vis_th,
+                inc_vid,
+                Some(&cancel),
+                Some(&prog_cb),
+            );
+            let elapsed = t0.elapsed().as_secs_f64();
+            let _ = tx.send(WorkerEvent::CleanerFinished {
+                pairs,
+                elapsed_secs: elapsed,
+            });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn poll_worker_events(&mut self) {
+        while let Ok(ev) = self.worker_rx.try_recv() {
+            match ev {
+                WorkerEvent::Progress(info) => {
+                    self.progress_fraction = if info.total > 0 {
+                        (info.current as f32 / info.total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.15
+                    };
+                    self.progress_headline = if info.total > 0 {
+                        format!("{} ({} / {})", info.status_label, info.current, info.total)
+                    } else {
+                        info.status_label
+                    };
+                    self.progress_detail = if info.target_rel.is_empty() {
+                        info.filename
+                    } else {
+                        format!("{}  →  {}", info.filename, info.target_rel)
+                    };
+
+                    let mut parts = Vec::new();
+                    let eta_txt = format_eta_cz(info.eta_seconds);
+                    if !eta_txt.is_empty() {
+                        parts.push(eta_txt);
+                    }
+                    if let Some(spd) = info.speed_items_per_sec {
+                        if spd >= 0.1 {
+                            parts.push(format!("{spd:.0} soub./s"));
+                        }
+                    }
+                    self.progress_eta_speed = parts.join("  •  ");
+                }
+                WorkerEvent::Log(msg) => {
+                    self.logs.push(msg);
+                    if self.logs.len() > 500 {
+                        self.logs.drain(0..100);
+                    }
+                }
+                WorkerEvent::SortFinished {
+                    plan,
+                    stats,
+                    dry_run,
+                    elapsed_secs,
+                    cancelled,
+                } => {
+                    self.is_running = false;
+                    self.progress_fraction = if cancelled { 0.0 } else { 1.0 };
+                    self.progress_eta_speed = format!("hotovo za {elapsed_secs:.2} s");
+                    if cancelled {
+                        self.progress_headline = "Operace byla zrušena uživatelem.".to_string();
+                        self.status_banner =
+                            Some(("Operace byla zastavena.".to_string(), true));
+                    } else if dry_run {
+                        self.progress_headline = format!(
+                            "Náhled nanečisto hotov ({} položek za {elapsed_secs:.2} s)",
+                            plan.len()
+                        );
+                        self.status_banner = Some((
+                            format!(
+                                "Náhled připraven: {} originálů, {} duplikátů, {} již v cíli ({elapsed_secs:.2} s). Nic nebylo zkopírováno.",
+                                stats.originals_count,
+                                stats.duplicates_exact + stats.duplicates_visual,
+                                stats.already_in_dest_count
+                            ),
+                            false,
+                        ));
+                    } else {
+                        self.progress_headline = format!(
+                            "Třídění dokončeno: {} souborů zpracováno za {elapsed_secs:.2} s",
+                            stats.processed_ok
+                        );
+                        self.status_banner = Some((
+                            format!(
+                                "Hotovo za {elapsed_secs:.2} s! Zpracováno {} souborů, přeskočeno {} již v cíli, chyby: {}.",
+                                stats.processed_ok, stats.already_in_dest_count, stats.errors_count
+                            ),
+                            stats.errors_count > 0,
+                        ));
+                    }
+                    self.plan = plan;
+                    self.stats = stats;
+                    self.filter_dirty = true;
+                    self.selected_plan_idx = if self.plan.is_empty() { None } else { Some(0) };
+                }
+                WorkerEvent::UndoFinished { message } => {
+                    self.is_running = false;
+                    self.progress_fraction = 1.0;
+                    self.progress_headline = message.clone();
+                    self.progress_detail.clear();
+                    self.progress_eta_speed.clear();
+                    self.status_banner = Some((message, false));
+                }
+                WorkerEvent::CleanerProgress {
+                    current,
+                    total,
+                    label,
+                } => {
+                    self.progress_fraction = if total > 0 {
+                        (current as f32 / total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.2
+                    };
+                    self.progress_headline =
+                        format!("Hledání duplikátů ({current} / {total})");
+                    self.progress_detail = label;
+                }
+                WorkerEvent::CleanerFinished {
+                    pairs,
+                    elapsed_secs,
+                } => {
+                    self.is_running = false;
+                    self.progress_fraction = 1.0;
+                    let cnt = pairs.len();
+                    self.cleaner_pairs = pairs;
+                    self.cleaner_idx = 0;
+                    self.cleaner_status = format!(
+                        "Nalezeno {cnt} párů duplikátů za {elapsed_secs:.2} s."
+                    );
+                    self.progress_headline = self.cleaner_status.clone();
+                    self.progress_detail.clear();
+                }
+            }
+        }
+    }
+
+    fn rebuild_filtered_results(&mut self) {
+        if !self.filter_dirty {
+            return;
+        }
+        let q = self.results_search.trim().to_lowercase();
+        let flt = self.results_filter.as_str();
+
+        self.filtered_indices = self
+            .plan
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| {
+                let ok_flt = match flt {
+                    "originals" => it.status == "planned" || (it.status == "done" && !it.is_duplicate && !it.is_other_file),
+                    "duplicates" => it.is_duplicate && it.status != "already_in_dest",
+                    "already" => it.status == "already_in_dest",
+                    "other" => it.is_other_file,
+                    "special" => {
+                        it.special_tag.is_some()
+                            || it.status == "corrupt"
+                            || it.status == "error"
+                            || it.status == "filtered"
+                    }
+                    _ => true,
+                };
+                if !ok_flt {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                let src_s = it.source_path.to_string_lossy().to_lowercase();
+                let dst_s = it
+                    .target_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                let loc_s = it.location_label.to_lowercase();
+                let alb_s = it
+                    .album_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase();
+                let tag_s = it
+                    .special_tag
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase();
+                src_s.contains(&q)
+                    || dst_s.contains(&q)
+                    || loc_s.contains(&q)
+                    || alb_s.contains(&q)
+                    || tag_s.contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        self.filter_dirty = false;
+    }
+
+    fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+        for df in dropped {
+            let Some(path) = df.path else {
+                continue;
+            };
+            if self.tab == ActiveTab::Viewer {
+                if path.is_dir() {
+                    self.viewer.open_folder(&path, ctx);
+                } else if path.is_file() {
+                    self.viewer.open_file(&path, ctx);
+                }
+            } else if path.is_dir() {
+                self.add_source_folder(path);
+            } else if path.is_file() && is_photo_ext(&ext_lower(&path)) {
+                self.tab = ActiveTab::Viewer;
+                self.viewer.open_file(&path, ctx);
+            }
+        }
+    }
+
+    fn show_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new("📷 FotoTřídič 2.0").strong());
+            ui.add_space(12.0);
+
+            ui.selectable_value(&mut self.tab, ActiveTab::Basic, "1. Základní nastavení");
+            ui.selectable_value(&mut self.tab, ActiveTab::Smart, "2. Chytré funkce");
+            let res_lbl = if self.plan.is_empty() {
+                "3. Průběh a výsledky".to_string()
+            } else {
+                format!("3. Průběh a výsledky ({})", self.plan.len())
+            };
+            ui.selectable_value(&mut self.tab, ActiveTab::Results, res_lbl);
+            let cln_lbl = if self.cleaner_pairs.is_empty() {
+                "4. Promazat duplikáty".to_string()
+            } else {
+                format!("4. Promazat duplikáty ({})", self.cleaner_pairs.len())
+            };
+            ui.selectable_value(&mut self.tab, ActiveTab::Cleaner, cln_lbl);
+            ui.selectable_value(&mut self.tab, ActiveTab::Viewer, "5. Prohlížeč fotek");
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let theme_lbl = if self.settings.dark_mode {
+                    "☀ Světlý"
+                } else {
+                    "🌙 Tmavý"
+                };
+                if ui.button(theme_lbl).clicked() {
+                    self.settings.dark_mode = !self.settings.dark_mode;
+                    apply_visual_theme(ctx, self.settings.dark_mode);
+                    self.save_settings();
+                }
+            });
+        });
+
+        if let Some((msg, is_err)) = self.status_banner.clone() {
+            ui.add_space(4.0);
+            let bg = if is_err {
+                Color32::from_rgba_unmultiplied(185, 28, 28, 35)
+            } else {
+                Color32::from_rgba_unmultiplied(21, 128, 61, 35)
+            };
+            let fg = if is_err {
+                Color32::from_rgb(220, 38, 38)
+            } else if self.settings.dark_mode {
+                Color32::from_rgb(74, 222, 128)
+            } else {
+                Color32::from_rgb(21, 128, 61)
+            };
+            egui::Frame::none()
+                .fill(bg)
+                .rounding(Rounding::same(5.0))
+                .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(msg).color(fg).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("✕").clicked() {
+                                self.status_banner = None;
+                            }
+                        });
+                    });
+                });
+        }
+    }
+
+    fn show_bottom_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            let can_run = !self.is_running;
+            if ui
+                .add_enabled(
+                    can_run,
+                    egui::Button::new(RichText::new("🔍 Náhled nanečisto").strong())
+                        .min_size(Vec2::new(145.0, 32.0)),
+                )
+                .on_hover_text("Analyzuje fotky a ukáže přesný plán cílových cest bez kopírování")
+                .clicked()
+            {
+                self.start_sorting(true, ctx);
+            }
+
+            let go_btn = egui::Button::new(
+                RichText::new("▶ Spustit třídění")
+                    .color(Color32::WHITE)
+                    .strong(),
+            )
+            .fill(Color32::from_rgb(29, 78, 216))
+            .min_size(Vec2::new(155.0, 32.0));
+            if ui.add_enabled(can_run, go_btn).clicked() {
+                self.start_sorting(false, ctx);
+            }
+
+            if ui
+                .add_enabled(
+                    self.is_running,
+                    egui::Button::new(RichText::new("⏹ Zrušit").color(Color32::from_rgb(185, 28, 28)))
+                        .min_size(Vec2::new(90.0, 32.0)),
+                )
+                .clicked()
+            {
+                self.cancel_flag.store(true, Ordering::Relaxed);
+            }
+
+            if ui
+                .add_enabled(
+                    can_run,
+                    egui::Button::new("↩ Vrátit poslední akci").min_size(Vec2::new(145.0, 32.0)),
+                )
+                .on_hover_text("Vrátí poslední spuštěné kopírování nebo přesun podle žurnálu v cílové složce")
+                .clicked()
+            {
+                self.start_undo(ctx);
+            }
+
+            ui.separator();
+
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&self.progress_headline).strong());
+                    if !self.progress_eta_speed.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(&self.progress_eta_speed)
+                                    .color(Color32::from_rgb(37, 99, 235))
+                                    .strong(),
+                            );
+                        });
+                    }
+                });
+
+                let pct = (self.progress_fraction * 100.0).round();
+                let bar_txt = if self.is_running || self.progress_fraction > 0.0 {
+                    format!("{pct:.0} %  {}", self.progress_detail)
+                } else {
+                    self.progress_detail.clone()
+                };
+                ui.add(
+                    egui::ProgressBar::new(self.progress_fraction)
+                        .text(bar_txt)
+                        .animate(self.is_running),
+                );
+            });
+        });
+    }
+
+    fn show_tab_basic(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // 1) Zdrojové a cílové složky
+                ui.columns(2, |cols| {
+                    egui::Frame::group(cols[0].style()).show(&mut cols[0], |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("📥 Zdrojové složky (lze přetáhnout i myší)").strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if !self.settings.config.source_dirs.is_empty()
+                                    && ui.small_button("Vyčistit vše").clicked()
+                                {
+                                    self.settings.config.source_dirs.clear();
+                                }
+                            });
+                        });
+
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("➕ Přidat složku…").clicked() {
+                                if let Some(d) = rfd::FileDialog::new()
+                                    .set_title("Vyberte zdrojovou složku s fotkami")
+                                    .pick_folder()
+                                {
+                                    self.add_source_folder(d);
+                                }
+                            }
+                            if ui
+                                .button("📚 Více složek…")
+                                .on_hover_text("Vyberte více složek najednou (Ctrl / Shift v dialogu)")
+                                .clicked()
+                            {
+                                if let Some(dirs) = rfd::FileDialog::new()
+                                    .set_title("Vyberte více zdrojových složek")
+                                    .pick_folders()
+                                {
+                                    for d in dirs {
+                                        self.add_source_folder(d);
+                                    }
+                                }
+                            }
+                            if ui
+                                .button("🗂 Podsložky najednou…")
+                                .on_hover_text("Otevře přehledný zaškrtávací seznam podsložek vybraného disku nebo složky")
+                                .clicked()
+                            {
+                                self.open_subfolder_picker();
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("sources_scroll")
+                            .max_height(105.0)
+                            .show(ui, |ui| {
+                                if self.settings.config.source_dirs.is_empty() {
+                                    ui.label(
+                                        RichText::new("Zatím není vybrána žádná zdrojová složka.")
+                                            .italics()
+                                            .weak(),
+                                    );
+                                } else {
+                                    let mut remove_idx = None;
+                                    for (i, p) in
+                                        self.settings.config.source_dirs.iter().enumerate()
+                                    {
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button("✕").clicked() {
+                                                remove_idx = Some(i);
+                                            }
+                                            ui.label(p.to_string_lossy());
+                                        });
+                                    }
+                                    if let Some(idx) = remove_idx {
+                                        self.settings.config.source_dirs.remove(idx);
+                                    }
+                                }
+                            });
+                    });
+
+                    egui::Frame::group(cols[1].style()).show(&mut cols[1], |ui| {
+                        ui.label(RichText::new("🎯 Cílová složka (může již obsahovat dříve vytříděné fotky)").strong());
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.dest_dir_text)
+                                    .hint_text("Např. D:\\FotoArchiv")
+                                    .desired_width(ui.available_width() - 145.0),
+                            );
+                            if ui.button("Vybrat…").clicked() {
+                                if let Some(d) = rfd::FileDialog::new()
+                                    .set_title("Vyberte cílovou složku")
+                                    .pick_folder()
+                                {
+                                    self.dest_dir_text = d.to_string_lossy().to_string();
+                                }
+                            }
+                            if ui.button("Otevřít").clicked() {
+                                let p = PathBuf::from(self.dest_dir_text.trim());
+                                if p.exists() {
+                                    let _ = std::process::Command::new("explorer.exe")
+                                        .arg(p)
+                                        .spawn();
+                                }
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.label("Volitelná 2. záložní kopie na jiný disk (NAS / externí HDD):");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings.backup_dest_text)
+                                    .hint_text("Nepovinné — např. E:\\ZalohaFotek")
+                                    .desired_width(ui.available_width() - 80.0),
+                            );
+                            if ui.button("Vybrat…").clicked() {
+                                if let Some(d) = rfd::FileDialog::new()
+                                    .set_title("Vyberte složku pro 2. záložní kopii")
+                                    .pick_folder()
+                                {
+                                    self.settings.backup_dest_text =
+                                        d.to_string_lossy().to_string();
+                                }
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        if !self.dest_dir_text.trim().is_empty()
+                            && Path::new(self.dest_dir_text.trim()).exists()
+                        {
+                            if ui.button("🖼 Prohlédnout cílovou složku v Prohlížeči fotek").clicked()
+                            {
+                                let d = PathBuf::from(self.dest_dir_text.trim());
+                                self.viewer.open_folder(&d, ctx);
+                                self.tab = ActiveTab::Viewer;
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                // 2) Rychlé šablony na 1 klik + živý náhled struktury
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("⚡ Rychlá šablona:").strong());
+                        if ui
+                            .button("Rok \\ Měsíc \\ fotky (2024\\05)")
+                            .on_hover_text("Vytvoří Rok -> Měsíc -> a rovnou fotky (specifické názvy alb zachová jako podsložku)")
+                            .clicked()
+                        {
+                            self.settings.config.primary_mode = "time_only".to_string();
+                            self.settings.config.time_format = "Y/M".to_string();
+                            self.settings.config.album_mode = "subfolder".to_string();
+                        }
+                        if ui
+                            .button("Rok \\ Měsíc slovně (2024\\Květen)")
+                            .clicked()
+                        {
+                            self.settings.config.primary_mode = "time_only".to_string();
+                            self.settings.config.time_format = "Y/M_cz".to_string();
+                            self.settings.config.album_mode = "subfolder".to_string();
+                        }
+                        if ui
+                            .button("Rok \\ Měsíc \\ Země \\ Město")
+                            .clicked()
+                        {
+                            self.settings.config.primary_mode = "time_then_place".to_string();
+                            self.settings.config.time_format = "Y/M_name".to_string();
+                            self.settings.config.location_format = "country/city".to_string();
+                            self.settings.config.album_mode = "subfolder".to_string();
+                        }
+                        if ui
+                            .button("Jen roky + názvy alb (2024 - Dovolená)")
+                            .clicked()
+                        {
+                            self.settings.config.primary_mode = "time_only".to_string();
+                            self.settings.config.time_format = "Y".to_string();
+                            self.settings.config.album_mode = "year_prefix".to_string();
+                        }
+                        if ui
+                            .button("Země \\ Město \\ Rok")
+                            .clicked()
+                        {
+                            self.settings.config.primary_mode = "place_then_time".to_string();
+                            self.settings.config.time_format = "Y".to_string();
+                            self.settings.config.location_format = "country/city".to_string();
+                            self.settings.config.album_mode = "subfolder".to_string();
+                        }
+                    });
+
+                    // Živý výpočet ukázkové cesty
+                    let sample_dt = NaiveDate::from_ymd_opt(2024, 5, 18)
+                        .and_then(|d| d.and_hms_opt(14, 32, 10));
+                    let sample_loc = OfflineLocation {
+                        country: "Česko".to_string(),
+                        city: "Praha".to_string(),
+                        state: "Praha".to_string(),
+                        country_code: "CZ".to_string(),
+                    };
+                    let mut preview_cfg = self.settings.config.clone();
+                    let root_disp = if self.dest_dir_text.trim().is_empty() {
+                        PathBuf::from("C:\\FotoArchiv")
+                    } else {
+                        PathBuf::from(self.dest_dir_text.trim())
+                    };
+                    preview_cfg.dest_dir = root_disp.clone();
+
+                    let rel_plain = build_relative_folder(
+                        sample_dt,
+                        Some(&sample_loc),
+                        &preview_cfg,
+                        None,
+                        false,
+                        false,
+                        "Canon EOS R6",
+                    );
+                    let rel_album = build_relative_folder(
+                        sample_dt,
+                        Some(&sample_loc),
+                        &preview_cfg,
+                        if preview_cfg.album_mode == "ignore" {
+                            None
+                        } else {
+                            Some("Dovolená_Itálie")
+                        },
+                        false,
+                        false,
+                        "Canon EOS R6",
+                    );
+                    let (sample_fname, always_num) = format_desired_filename(
+                        Path::new("IMG_1234.JPG"),
+                        sample_dt,
+                        Some(&sample_loc),
+                        &preview_cfg.rename_mode,
+                        "Canon EOS R6",
+                    );
+                    let fname_disp = if always_num {
+                        let p = Path::new(&sample_fname);
+                        format!(
+                            "{}_001.{}",
+                            p.file_stem().unwrap_or_default().to_string_lossy(),
+                            p.extension().unwrap_or_default().to_string_lossy()
+                        )
+                    } else {
+                        sample_fname
+                    };
+
+                    let p_plain = root_disp.join(rel_plain).join(&fname_disp);
+                    let p_album = root_disp.join(rel_album).join(&fname_disp);
+
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Ukázka běžné fotky:").weak());
+                        ui.monospace(p_plain.to_string_lossy());
+                        if p_album != p_plain {
+                            ui.separator();
+                            ui.label(RichText::new("Ze specifické složky:").weak());
+                            ui.monospace(p_album.to_string_lossy());
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                // 3) Podrobné nastavení struktury, duplikátů a provedení
+                ui.columns(2, |cols| {
+                    egui::Frame::group(cols[0].style()).show(&mut cols[0], |ui| {
+                        ui.label(RichText::new("🗂 Struktura složek, názvy alb a přejmenování").strong());
+                        egui::Grid::new("grid_structure")
+                            .num_columns(2)
+                            .spacing([10.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("Hlavní režim třídění:");
+                                combo_choice(
+                                    ui,
+                                    "cb_primary",
+                                    &mut self.settings.config.primary_mode,
+                                    &[
+                                        ("time_only", "Pouze podle času (Rok / Měsíc…)"),
+                                        ("time_then_place", "Čas → Místo (GPS město a země)"),
+                                        ("place_then_time", "Místo → Čas"),
+                                        ("place_only", "Pouze podle místa (GPS)"),
+                                    ],
+                                );
+                                ui.end_row();
+
+                                ui.label("Formát data (složky):");
+                                combo_choice(
+                                    ui,
+                                    "cb_time",
+                                    &mut self.settings.config.time_format,
+                                    &[
+                                        ("Y/M", "Rok \\ Měsíc číselně (2024\\05)"),
+                                        ("Y/M_cz", "Rok \\ Měsíc česky (2024\\Květen)"),
+                                        ("Y/M_name", "Rok \\ 05 - Květen (2024\\05 - Květen)"),
+                                        ("Y", "Pouze roky (2024)"),
+                                        ("Y/M/D", "Rok \\ Měsíc \\ Den (2024\\05\\18)"),
+                                        ("Y/Y-M-D", "Rok \\ 2024-05-18"),
+                                        ("Y-M", "Jedna úroveň: 2024-05"),
+                                        ("Y-M-D", "Jedna úroveň: 2024-05-18"),
+                                        ("Y_M_cz", "Jedna úroveň: 2024 - Květen"),
+                                    ],
+                                );
+                                ui.end_row();
+
+                                if self.settings.config.primary_mode != "time_only" {
+                                    ui.label("Formát místa (GPS):");
+                                    combo_choice(
+                                        ui,
+                                        "cb_loc",
+                                        &mut self.settings.config.location_format,
+                                        &[
+                                            ("country/city", "Země \\ Město (Česko\\Praha)"),
+                                            ("country - city", "Země - Město (Česko - Praha)"),
+                                            ("country/state/city", "Země \\ Kraj \\ Město"),
+                                            ("city", "Pouze město (Praha)"),
+                                            ("country", "Pouze země (Česko)"),
+                                        ],
+                                    );
+                                    ui.end_row();
+                                }
+
+                                ui.label("Specifické názvy složek:");
+                                combo_choice(
+                                    ui,
+                                    "cb_album",
+                                    &mut self.settings.config.album_mode,
+                                    &[
+                                        ("subfolder", "Podsložka v datu (2024\\05\\Dovolená)"),
+                                        ("year_prefix", "Připojit k roku (2024 - Dovolená)"),
+                                        ("date_suffix", "Připojit k měsíci (05 - Dovolená)"),
+                                        ("separate", "Samostatná složka Alba\\2024 - Dovolená"),
+                                        ("ignore", "Ignorovat původní názvy složek"),
+                                    ],
+                                );
+                                ui.end_row();
+
+                                ui.label("Přejmenování souborů:");
+                                combo_choice(
+                                    ui,
+                                    "cb_rename",
+                                    &mut self.settings.config.rename_mode,
+                                    &[
+                                        ("keep", "Ponechat původní názvy (IMG_1234.jpg)"),
+                                        ("date_original", "Datum + původní název (2024-05-18_14-32-10_IMG_1234.jpg)"),
+                                        ("date_seq", "Datum + pořadí (2024-05-18_14-32-10_001.jpg)"),
+                                        ("date_place", "Datum + město (2024-05-18_14-32-10_Praha_001.jpg)"),
+                                        ("date_camera", "Datum + fotoaparát (2024-05-18_14-32-10_Canon_001.jpg)"),
+                                    ],
+                                );
+                                ui.end_row();
+                            });
+
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            &mut self.settings.config.include_videos,
+                            "Zahrnout i videa (MP4, MOV, AVI, MKV, 3GP, MTS…)",
+                        );
+                        ui.checkbox(
+                            &mut self.settings.config.pair_sidecars,
+                            "Párovat .xmp a .aae sidecar soubory společně s fotkou",
+                        );
+                        ui.checkbox(
+                            &mut self.settings.config.use_mtime_fallback,
+                            "Když chybí EXIF i datum v názvu, použít datum změny souboru",
+                        );
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut self.settings.config.move_other_files,
+                                "Ostatní soubory mimo fotek (PDF, DOCX, ZIP…) uložit bokem do:",
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.settings.config.other_files_folder_name,
+                                )
+                                .desired_width(120.0),
+                            );
+                        });
+                    });
+
+                    egui::Frame::group(cols[1].style()).show(&mut cols[1], |ui| {
+                        ui.label(RichText::new("🧬 Duplikáty, sloučení s archivem a způsob provedení").strong());
+                        egui::Grid::new("grid_dups")
+                            .num_columns(2)
+                            .spacing([10.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("Hledání duplikátů:");
+                                combo_choice(
+                                    ui,
+                                    "cb_dup_det",
+                                    &mut self.settings.config.duplicate_detection,
+                                    &[
+                                        ("exact", "Přesné kopie (bleskový SHA-256)"),
+                                        ("exact_and_visual", "Přesné + vizuálně podobné fotky (64bit dHash)"),
+                                        ("off", "Nekontrolovat duplikáty"),
+                                    ],
+                                );
+                                ui.end_row();
+
+                                if self.settings.config.duplicate_detection != "off" {
+                                    ui.label("Co s duplikáty:");
+                                    combo_choice(
+                                        ui,
+                                        "cb_dup_act",
+                                        &mut self.settings.config.duplicate_action,
+                                        &[
+                                            ("subfolder", "Oddělit do podsložky „duplikáty“ u originálu"),
+                                            ("root_duplicates", "Oddělit do centrální složky „duplikáty“ v cíli"),
+                                            ("skip", "Přeskočit (vůbec nekopírovat)"),
+                                            ("keep", "Ponechat normálně s číselnou příponou"),
+                                        ],
+                                    );
+                                    ui.end_row();
+                                }
+
+                                if self.settings.config.duplicate_detection == "exact_and_visual" {
+                                    ui.label("Citlivost podobnosti:");
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.settings.config.visual_threshold,
+                                            1..=12,
+                                        )
+                                        .text("bitů (5 = doporučeno)"),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut self.settings.config.skip_already_in_dest,
+                            "Plynulé sloučení: přeskočit fotky i dokumenty, které už v cílové složce jsou",
+                        );
+
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Režim operace:").strong());
+                            ui.radio_value(
+                                &mut self.settings.config.operation,
+                                "copy".to_string(),
+                                "Kopírovat (původní soubory zůstanou nedotčeny)",
+                            );
+                            ui.radio_value(
+                                &mut self.settings.config.operation,
+                                "move".to_string(),
+                                "Přesunout",
+                            );
+                        });
+                        if self.settings.config.operation == "move" {
+                            ui.checkbox(
+                                &mut self.settings.config.remove_empty_source_dirs,
+                                "Po přesunu smazat prázdné podsložky ve zdroji",
+                            );
+                        }
+
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Min. velikost (KB):");
+                            ui.add(
+                                egui::DragValue::new(&mut self.settings.config.min_file_size_kb)
+                                    .range(0..=100_000)
+                                    .speed(5.0),
+                            );
+                            ui.separator();
+                            ui.label("Datum od:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings.date_from_text)
+                                    .hint_text("01.01.2020")
+                                    .desired_width(85.0),
+                            );
+                            ui.label("do:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings.date_to_text)
+                                    .hint_text("31.12.2026")
+                                    .desired_width(85.0),
+                            );
+                        });
+                    });
+                });
+            });
+    }
+
+    fn show_tab_smart(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.columns(2, |cols| {
+                    // Levý sloupec
+                    egui::Frame::group(cols[0].style()).show(&mut cols[0], |ui| {
+                        ui.checkbox(
+                            &mut self.settings.config.auto_cluster_events,
+                            RichText::new("📅 Automaticky seskupit bezejmenné fotky do Událostí podle časových mezer")
+                                .strong(),
+                        );
+                        ui.label("Když fotky nejsou v pojmenované složce, seskupí souvislé focení (např. víkendový výlet) do podsložky Událost DD.MM.RRRR.");
+                        ui.horizontal(|ui| {
+                            ui.label("Nová událost po pauze (hod):");
+                            ui.add(
+                                egui::DragValue::new(&mut self.settings.config.event_gap_hours)
+                                    .range(0.5..=72.0)
+                                    .speed(0.5),
+                            );
+                            ui.label("Min. fotek:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.settings.config.event_min_photos)
+                                    .range(2..=100),
+                            );
+                        });
+                    });
+
+                    cols[0].add_space(6.0);
+
+                    egui::Frame::group(cols[0].style()).show(&mut cols[0], |ui| {
+                        ui.checkbox(
+                            &mut self.settings.config.separate_bursts,
+                            RichText::new("⚡ Oddělit sériové snímky (Burst) a hlavní nechat nejostřejší fotku")
+                                .strong(),
+                        );
+                        ui.label("Ze sekvence vyfocené během pár sekund vybere pomocí 2D Laplaciánu nejostřejší záběr a ostatní odloží do podsložky.");
+                        ui.horizontal(|ui| {
+                            ui.label("Okno (s):");
+                            ui.add(
+                                egui::DragValue::new(&mut self.settings.config.burst_window_seconds)
+                                    .range(0.5..=15.0)
+                                    .speed(0.2),
+                            );
+                            ui.label("Min. v sérii:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.settings.config.burst_min_photos)
+                                    .range(2..=30),
+                            );
+                            ui.label("Složka:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings.config.burst_folder_name)
+                                    .desired_width(90.0),
+                            );
+                        });
+                    });
+
+                    cols[0].add_space(6.0);
+
+                    egui::Frame::group(cols[0].style()).show(&mut cols[0], |ui| {
+                        ui.label(RichText::new("🎬 Oddělení videí, RAW souborů a fotoaparátů").strong());
+                        ui.horizontal(|ui| {
+                            ui.label("Videa:");
+                            combo_choice(
+                                ui,
+                                "cb_vid_sep",
+                                &mut self.settings.config.separate_videos_mode,
+                                &[
+                                    ("none", "Nechat společně s fotkami"),
+                                    ("subfolder", "Do podsložky Videa v daném datu"),
+                                    ("root", "Do samostatné hlavní složky Videa"),
+                                ],
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut self.settings.config.separate_raws,
+                                "Oddělit RAW soubory (.CR2, .CR3, .NEF, .ARW, .DNG…) do podsložky:",
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings.config.raws_folder_name)
+                                    .desired_width(75.0),
+                            );
+                        });
+                        ui.checkbox(
+                            &mut self.settings.config.group_by_camera,
+                            "Rozdělit podsložky také podle modelu fotoaparátu / telefonu z EXIFu",
+                        );
+                    });
+
+                    // Pravý sloupec
+                    egui::Frame::group(cols[1].style()).show(&mut cols[1], |ui| {
+                        ui.checkbox(
+                            &mut self.settings.config.separate_screenshots_chats,
+                            RichText::new("📱 Oddělit snímky obrazovky (Screenshoty) a obrázky z chatů (WhatsApp, Messenger…)")
+                                .strong(),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Složka screenshotů:");
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.settings.config.screenshots_folder_name,
+                                )
+                                .desired_width(110.0),
+                            );
+                            ui.label("Složka chatů:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings.config.chats_folder_name)
+                                    .desired_width(120.0),
+                            );
+                        });
+                    });
+
+                    cols[1].add_space(6.0);
+
+                    egui::Frame::group(cols[1].style()).show(&mut cols[1], |ui| {
+                        ui.checkbox(
+                            &mut self.settings.config.detect_blurry,
+                            RichText::new("🔍 Rozpoznat rozmazané fotky a přesunout je do podsložky")
+                                .strong(),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Práh ostrosti:");
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.settings.config.blur_threshold,
+                                    15.0..=200.0,
+                                ),
+                            );
+                            ui.label("Složka:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings.config.blurry_folder_name)
+                                    .desired_width(95.0),
+                            );
+                        });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut self.settings.config.detect_corrupt,
+                                "Zachytit poškozené / nečitelné obrázky bokem do složky:",
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.settings.config.corrupt_folder_name,
+                                )
+                                .desired_width(100.0),
+                            );
+                        });
+                    });
+
+                    cols[1].add_space(6.0);
+
+                    egui::Frame::group(cols[1].style()).show(&mut cols[1], |ui| {
+                        ui.label(RichText::new("🕒 Google Takeout JSON & korekce posunu času").strong());
+                        ui.checkbox(
+                            &mut self.settings.config.use_takeout_json,
+                            "Načítat datum pořízení a GPS z přiložených .json souborů (export Google Fotky / Takeout)",
+                        );
+                        ui.separator();
+                        ui.checkbox(
+                            &mut self.settings.config.time_shift_enabled,
+                            "Posunout čas pořízení (např. špatně nastavené časové pásmo ve fotoaparátu)",
+                        );
+                        if self.settings.config.time_shift_enabled {
+                            ui.horizontal(|ui| {
+                                ui.label("Hodiny (+/-):");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.settings.config.time_shift_hours)
+                                        .range(-48..=48),
+                                );
+                                ui.label("Minuty (+/-):");
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut self.settings.config.time_shift_minutes,
+                                    )
+                                    .range(-59..=59),
+                                );
+                                ui.label("Jen zařízení:");
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.settings.config.time_shift_device_filter,
+                                    )
+                                    .hint_text("např. Canon (prázdné = vše)")
+                                    .desired_width(140.0),
+                                );
+                            });
+                        }
+                    });
+                });
+            });
+    }
+
+    fn show_tab_results(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.rebuild_filtered_results();
+
+        // Souhrnný pás statistik + export CSV
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("Celkem: {}", self.stats.total_found)).strong(),
+            );
+            ui.separator();
+            ui.label(
+                RichText::new(format!("Originály: {}", self.stats.originals_count))
+                    .color(Color32::from_rgb(21, 128, 61))
+                    .strong(),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Duplikáty: {} přesné / {} podobné",
+                    self.stats.duplicates_exact, self.stats.duplicates_visual
+                ))
+                .color(Color32::from_rgb(180, 83, 9)),
+            );
+            if self.stats.already_in_dest_count > 0 {
+                ui.label(
+                    RichText::new(format!("Už v cíli: {}", self.stats.already_in_dest_count))
+                        .color(Color32::from_rgb(37, 99, 235)),
+                );
+            }
+            if self.stats.other_planned_count > 0 {
+                ui.label(format!("Ostatní: {}", self.stats.other_planned_count));
+            }
+            if self.stats.albums_detected_count > 0 || self.stats.events_detected_count > 0 {
+                ui.label(format!(
+                    "Alba/Události: {}/{}",
+                    self.stats.albums_detected_count, self.stats.events_detected_count
+                ));
+            }
+            if self.stats.errors_count > 0 {
+                ui.label(
+                    RichText::new(format!("Chyby: {}", self.stats.errors_count))
+                        .color(Color32::from_rgb(185, 28, 28))
+                        .strong(),
+                );
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.toggle_value(&mut self.show_logs, format!("📋 Log ({})", self.logs.len()));
+                if !self.plan.is_empty() && ui.button("💾 Exportovat CSV…").clicked() {
+                    if let Some(csv_p) = rfd::FileDialog::new()
+                        .set_title("Uložit přehled třídění do CSV")
+                        .set_file_name("plan_trideni.csv")
+                        .add_filter("CSV tabulka", &["csv"])
+                        .save_file()
+                    {
+                        match export_plan_to_csv(
+                            &self.plan,
+                            &self.settings.config.dest_dir,
+                            &csv_p,
+                        ) {
+                            Ok(()) => {
+                                self.status_banner = Some((
+                                    format!("CSV uloženo do {}", csv_p.display()),
+                                    false,
+                                ));
+                            }
+                            Err(e) => {
+                                self.status_banner =
+                                    Some((format!("Chyba při ukládání CSV: {e}"), true));
+                            }
+                        }
+                    }
+                }
+            });
+        });
+
+        ui.add_space(4.0);
+
+        // Filtr + rychlé vyhledávání
+        ui.horizontal(|ui| {
+            for (code, lbl) in [
+                ("all", "Vše"),
+                ("originals", "Originály"),
+                ("duplicates", "Duplikáty"),
+                ("already", "Už v cíli"),
+                ("other", "Ostatní soubory"),
+                ("special", "Speciální / Chyby"),
+            ] {
+                if ui
+                    .selectable_label(self.results_filter == code, lbl)
+                    .clicked()
+                {
+                    self.results_filter = code.to_string();
+                    self.filter_dirty = true;
+                }
+            }
+            ui.separator();
+            ui.label("🔎");
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.results_search)
+                    .hint_text("Hledat název, město, album, štítek…")
+                    .desired_width(240.0),
+            );
+            if resp.changed() {
+                self.filter_dirty = true;
+            }
+            if !self.results_search.is_empty() && ui.small_button("✕").clicked() {
+                self.results_search.clear();
+                self.filter_dirty = true;
+            }
+            ui.label(RichText::new(format!("Zobrazeno: {}", self.filtered_indices.len())).weak());
+        });
+
+        if self.filter_dirty {
+            self.rebuild_filtered_results();
+        }
+
+        ui.add_space(4.0);
+
+        if self.show_logs && !self.logs.is_empty() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("logs_area")
+                    .max_height(85.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &self.logs {
+                            ui.monospace(line);
+                        }
+                    });
+            });
+            ui.add_space(4.0);
+        }
+
+        // Pravý GPU inspektor vybrané položky + virtualizovaná tabulka vlevo
+        let mut open_in_viewer: Option<PathBuf> = None;
+
+        egui::SidePanel::right("results_inspector_panel")
+            .resizable(true)
+            .default_width(275.0)
+            .min_width(220.0)
+            .show_inside(ui, |ui| {
+                ui.label(RichText::new("🖼 Náhled vybrané položky").strong());
+                ui.separator();
+                if let Some(sel_idx) = self.selected_plan_idx {
+                    if let Some(item) = self.plan.get(sel_idx) {
+                        let preview_path = if item.status == "done" {
+                            item.target_path
+                                .as_ref()
+                                .filter(|p| p.exists())
+                                .unwrap_or(&item.source_path)
+                        } else if item.source_path.exists() {
+                            &item.source_path
+                        } else {
+                            item.target_path.as_ref().unwrap_or(&item.source_path)
+                        };
+
+                        if let Some((tex, (ow, oh))) =
+                            self.thumbs.get_or_request(preview_path, ctx)
+                        {
+                            let avail_w = ui.available_width().max(80.0);
+                            let tsize = tex.size_vec2();
+                            let scale = (avail_w / tsize.x).min(185.0 / tsize.y).min(1.0);
+                            ui.image((tex.id(), tsize * scale));
+                            ui.small(format!("Rozlišení: {ow} × {oh} px"));
+                        } else if is_photo_ext(&ext_lower(preview_path)) {
+                            if self.thumbs.is_failed(preview_path) {
+                                ui.colored_label(
+                                    Color32::from_rgb(185, 28, 28),
+                                    "Nelze dekódovat náhled.",
+                                );
+                            } else {
+                                ui.label("Načítám náhled…");
+                            }
+                        } else {
+                            ui.label("Náhled je dostupný pro fotky.");
+                        }
+
+                        ui.add_space(6.0);
+                        let fname = item
+                            .source_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        ui.label(RichText::new(fname).strong());
+                        ui.small(format!(
+                            "Velikost: {:.1} KB  |  Datum: {}",
+                            (item.file_size as f64) / 1024.0,
+                            item.date_label
+                        ));
+                        ui.small(format!("Zdroj data: {}", item.date_source));
+                        if item.location_label != "—" {
+                            ui.small(format!("Místo: {}", item.location_label));
+                        }
+                        if let Some(ref alb) = item.album_name {
+                            ui.small(format!("Album / Událost: {alb}"));
+                        }
+                        if let Some(ref tag) = item.special_tag {
+                            ui.small(format!("Štítek: {tag}"));
+                        }
+
+                        ui.add_space(8.0);
+                        if is_photo_ext(&ext_lower(preview_path)) && preview_path.exists() {
+                            if ui.button("🔍 Otevřít v Prohlížeči fotek").clicked() {
+                                open_in_viewer = Some(preview_path.to_path_buf());
+                            }
+                        }
+                        if preview_path.exists() && ui.button("📁 Zobrazit v Průzkumníku").clicked()
+                        {
+                            let _ = std::process::Command::new("explorer.exe")
+                                .arg(format!("/select,{}", preview_path.display()))
+                                .spawn();
+                        }
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Klikněte na řádek v tabulce pro zobrazení náhledu.\nDvojklikem otevřete fotku přímo v GPU Prohlížeči.")
+                            .weak(),
+                    );
+                }
+            });
+
+        // Virtualizovaná tabulka pro 100 000+ řádků při 60+ FPS
+        let dest_root = self.settings.config.dest_dir.clone();
+        let row_count = self.filtered_indices.len();
+
+        TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .sense(egui::Sense::click())
+            .column(Column::initial(105.0).at_least(80.0))
+            .column(Column::initial(175.0).at_least(110.0))
+            .column(Column::remainder().at_least(180.0))
+            .column(Column::initial(135.0).at_least(100.0))
+            .column(Column::initial(125.0).at_least(80.0))
+            .column(Column::initial(120.0).at_least(80.0))
+            .header(24.0, |mut header| {
+                header.col(|ui| {
+                    ui.strong("Stav");
+                });
+                header.col(|ui| {
+                    ui.strong("Zdrojový soubor");
+                });
+                header.col(|ui| {
+                    ui.strong("Cílová cesta");
+                });
+                header.col(|ui| {
+                    ui.strong("Datum");
+                });
+                header.col(|ui| {
+                    ui.strong("Místo");
+                });
+                header.col(|ui| {
+                    ui.strong("Album / Štítek");
+                });
+            })
+            .body(|body| {
+                body.rows(22.0, row_count, |mut row| {
+                    let plan_idx = self.filtered_indices[row.index()];
+                    let item = &self.plan[plan_idx];
+                    let is_sel = self.selected_plan_idx == Some(plan_idx);
+                    row.set_selected(is_sel);
+
+                    row.col(|ui| {
+                        let (lbl, col) = status_badge(item);
+                        ui.label(RichText::new(lbl).color(col).strong());
+                    });
+                    row.col(|ui| {
+                        let fname = item
+                            .source_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        ui.label(fname);
+                    });
+                    row.col(|ui| {
+                        let rel = match &item.target_path {
+                            Some(tp) => tp
+                                .strip_prefix(&dest_root)
+                                .unwrap_or(tp)
+                                .to_string_lossy()
+                                .to_string(),
+                            None => "—".to_string(),
+                        };
+                        ui.label(rel);
+                    });
+                    row.col(|ui| {
+                        ui.label(&item.date_label);
+                    });
+                    row.col(|ui| {
+                        ui.label(&item.location_label);
+                    });
+                    row.col(|ui| {
+                        let tag = item
+                            .special_tag
+                            .as_deref()
+                            .or(item.album_name.as_deref())
+                            .unwrap_or("—");
+                        ui.label(tag);
+                    });
+
+                    let r = row.response();
+                    if r.clicked() {
+                        self.selected_plan_idx = Some(plan_idx);
+                    }
+                    if r.double_clicked() {
+                        let p = if item.status == "done" {
+                            item.target_path
+                                .as_ref()
+                                .filter(|tp| tp.exists())
+                                .unwrap_or(&item.source_path)
+                                .clone()
+                        } else {
+                            item.source_path.clone()
+                        };
+                        if p.exists() && is_photo_ext(&ext_lower(&p)) {
+                            open_in_viewer = Some(p);
+                        }
+                    }
+                });
+            });
+
+        if let Some(p) = open_in_viewer {
+            self.viewer.open_file(&p, ctx);
+            self.tab = ActiveTab::Viewer;
+        }
+    }
+
+    fn show_tab_cleaner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Klávesové zkratky pro bleskové třídění párů
+        let mut act_dup = false;
+        let mut act_orig = false;
+        let mut act_keep = false;
+        if !ctx.wants_keyboard_input() && !self.cleaner_pairs.is_empty() && !self.is_running {
+            ctx.input(|i| {
+                if i.key_pressed(egui::Key::ArrowLeft) && self.cleaner_idx > 0 {
+                    self.cleaner_idx -= 1;
+                }
+                if i.key_pressed(egui::Key::ArrowRight)
+                    && self.cleaner_idx + 1 < self.cleaner_pairs.len()
+                {
+                    self.cleaner_idx += 1;
+                }
+                if i.key_pressed(egui::Key::D) {
+                    act_dup = true;
+                }
+                if i.key_pressed(egui::Key::O) {
+                    act_orig = true;
+                }
+                if i.key_pressed(egui::Key::K) {
+                    act_keep = true;
+                }
+            });
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Složka:");
+            if self.settings.cleaner_dir_text.is_empty() && !self.dest_dir_text.is_empty() {
+                self.settings.cleaner_dir_text = self.dest_dir_text.clone();
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings.cleaner_dir_text)
+                    .hint_text("Složka k vyčištění duplikátů")
+                    .desired_width(240.0),
+            );
+            if ui.button("Vybrat…").clicked() {
+                if let Some(d) = rfd::FileDialog::new()
+                    .set_title("Vyberte složku ke kontrole duplikátů")
+                    .pick_folder()
+                {
+                    self.settings.cleaner_dir_text = d.to_string_lossy().to_string();
+                }
+            }
+
+            combo_choice(
+                ui,
+                "cb_cln_mode",
+                &mut self.settings.cleaner_mode,
+                &[
+                    ("subfolders", "Jen podsložky „duplikáty“ (rychlé)"),
+                    ("all", "Prohledat celou složku odznovu"),
+                ],
+            );
+
+            ui.checkbox(&mut self.settings.cleaner_check_visual, "I podobné");
+            if self.settings.cleaner_check_visual {
+                ui.add(
+                    egui::DragValue::new(&mut self.settings.cleaner_visual_threshold)
+                        .range(1..=12)
+                        .prefix("práh "),
+                );
+            }
+            ui.checkbox(
+                &mut self.settings.cleaner_use_recycle_bin,
+                "Mazat do Koše Windows",
+            );
+
+            if ui
+                .add_enabled(!self.is_running, egui::Button::new(RichText::new("🔎 Skenovat").strong()))
+                .clicked()
+            {
+                self.start_cleaner_scan(ctx);
+            }
+
+            let exact_cnt = self
+                .cleaner_pairs
+                .iter()
+                .filter(|p| p.match_type.starts_with("Přesný"))
+                .count();
+            if exact_cnt > 0
+                && ui
+                    .button(
+                        RichText::new(format!("⚡ Smazat všechny přesné ({exact_cnt})"))
+                            .color(Color32::from_rgb(185, 28, 28)),
+                    )
+                    .clicked()
+            {
+                let recycle = self.settings.cleaner_use_recycle_bin;
+                let mut deleted = 0usize;
+                let mut remaining = Vec::new();
+                for pair in self.cleaner_pairs.drain(..) {
+                    if pair.match_type.starts_with("Přesný") {
+                        if action_delete_duplicate(&pair, recycle).is_ok() {
+                            deleted += 1;
+                        } else {
+                            remaining.push(pair);
+                        }
+                    } else {
+                        remaining.push(pair);
+                    }
+                }
+                self.cleaner_pairs = remaining;
+                if self.cleaner_idx >= self.cleaner_pairs.len() && !self.cleaner_pairs.is_empty() {
+                    self.cleaner_idx = self.cleaner_pairs.len() - 1;
+                }
+                self.cleaner_status = format!("Hromadně odstraněno {deleted} přesných duplikátů.");
+            }
+        });
+
+        if !self.cleaner_status.is_empty() {
+            ui.label(RichText::new(&self.cleaner_status).italics());
+        }
+        ui.separator();
+
+        if self.cleaner_pairs.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new("Klikněte na „Skenovat“ pro zobrazení a porovnání duplikátů vedle sebe.")
+                        .size(15.0)
+                        .weak(),
+                );
+            });
+            return;
+        }
+
+        if self.cleaner_idx >= self.cleaner_pairs.len() {
+            self.cleaner_idx = self.cleaner_pairs.len() - 1;
+        }
+
+        let pair = self.cleaner_pairs[self.cleaner_idx].clone();
+
+        // Ovládací lišta aktuálního páru
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(self.cleaner_idx > 0, egui::Button::new("◀ Předchozí"))
+                .clicked()
+            {
+                self.cleaner_idx -= 1;
+            }
+            ui.label(
+                RichText::new(format!(
+                    "Pár {} / {}  —  {}",
+                    self.cleaner_idx + 1,
+                    self.cleaner_pairs.len(),
+                    pair.match_type
+                ))
+                .strong(),
+            );
+            if ui
+                .add_enabled(
+                    self.cleaner_idx + 1 < self.cleaner_pairs.len(),
+                    egui::Button::new("Další ▶"),
+                )
+                .clicked()
+            {
+                self.cleaner_idx += 1;
+            }
+
+            ui.separator();
+            if ui
+                .button(
+                    RichText::new("🗑 Smazat duplikát [D]")
+                        .color(Color32::WHITE)
+                        .strong(),
+                )
+                .clicked()
+            {
+                act_dup = true;
+            }
+            if ui.button("🔄 Smazat originál a nechat duplikát [O]").clicked() {
+                act_orig = true;
+            }
+            if ui.button("✅ Ponechat oba [K]").clicked() {
+                act_keep = true;
+            }
+            ui.separator();
+            ui.label(RichText::new(pair.recommendation()).color(Color32::from_rgb(37, 99, 235)));
+        });
+
+        if act_dup {
+            match action_delete_duplicate(&pair, self.settings.cleaner_use_recycle_bin) {
+                Ok(()) => {
+                    self.cleaner_pairs.remove(self.cleaner_idx);
+                    self.cleaner_status = "Duplikát odstraněn.".to_string();
+                    return;
+                }
+                Err(e) => self.cleaner_status = format!("Chyba: {e}"),
+            }
+        } else if act_orig {
+            match action_delete_original(&pair, self.settings.cleaner_use_recycle_bin) {
+                Ok(()) => {
+                    self.cleaner_pairs.remove(self.cleaner_idx);
+                    self.cleaner_status = "Originál odstraněn, duplikát přesunut na jeho místo.".to_string();
+                    return;
+                }
+                Err(e) => self.cleaner_status = format!("Chyba: {e}"),
+            }
+        } else if act_keep {
+            match action_keep_both(&pair) {
+                Ok(_) => {
+                    self.cleaner_pairs.remove(self.cleaner_idx);
+                    self.cleaner_status = "Oba soubory ponechány.".to_string();
+                    return;
+                }
+                Err(e) => self.cleaner_status = format!("Chyba: {e}"),
+            }
+        }
+
+        ui.add_space(6.0);
+
+        // Porovnání Originál vs. Duplikát vedle sebe na GPU
+        let avail_h = (ui.available_height() - 110.0).max(160.0);
+        ui.columns(2, |cols| {
+            render_cleaner_card(
+                &mut cols[0],
+                ctx,
+                &mut self.thumbs,
+                "✅ ORIGINÁL (hlavní složka)",
+                Color32::from_rgb(21, 128, 61),
+                &pair.original_path,
+                pair.orig_size,
+                pair.orig_res,
+                pair.orig_dt,
+                &pair.orig_camera,
+                avail_h,
+            );
+            render_cleaner_card(
+                &mut cols[1],
+                ctx,
+                &mut self.thumbs,
+                "⚠ DUPLIKÁT",
+                Color32::from_rgb(180, 83, 9),
+                &pair.duplicate_path,
+                pair.dup_size,
+                pair.dup_res,
+                pair.dup_dt,
+                &pair.dup_camera,
+                avail_h,
+            );
+        });
+    }
+
+    fn show_subfolder_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.subfolder_modal.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let mut confirm = false;
+
+        egui::Window::new("🗂 Vyberte podsložky k přidání")
+            .collapsible(false)
+            .resizable(true)
+            .default_size([520.0, 420.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("Nadřazená složka: {}", modal.parent_dir.display()))
+                        .strong(),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Vybrat vše").clicked() {
+                        for e in &mut modal.entries {
+                            e.2 = true;
+                        }
+                    }
+                    if ui.button("Zrušit výběr").clicked() {
+                        for e in &mut modal.entries {
+                            e.2 = false;
+                        }
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(280.0)
+                    .show(ui, |ui| {
+                        for (_, name, checked) in &mut modal.entries {
+                            ui.checkbox(checked, name.as_str());
+                        }
+                    });
+                ui.separator();
+                let sel_cnt = modal.entries.iter().filter(|e| e.2).count();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            sel_cnt > 0,
+                            egui::Button::new(
+                                RichText::new(format!("➕ Přidat vybrané ({sel_cnt})")).strong(),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        confirm = true;
+                        keep_open = false;
+                    }
+                    if ui.button("Zavřít").clicked() {
+                        keep_open = false;
+                    }
+                });
+            });
+
+        if confirm {
+            for (path, _, checked) in modal.entries {
+                if checked {
+                    self.add_source_folder(path);
+                }
+            }
+        } else if keep_open {
+            self.subfolder_modal = Some(modal);
+        }
+    }
+}
+
+impl eframe::App for FotoTridicApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_worker_events();
+        self.thumbs.poll(ctx);
+        self.handle_drag_and_drop(ctx);
+
+        egui::TopBottomPanel::top("top_nav_panel")
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
+            )
+            .show(ctx, |ui| {
+                self.show_top_bar(ui, ctx);
+            });
+
+        if self.tab != ActiveTab::Viewer {
+            egui::TopBottomPanel::bottom("bottom_action_panel")
+                .frame(
+                    egui::Frame::side_top_panel(&ctx.style())
+                        .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
+                )
+                .show(ctx, |ui| {
+                    self.show_bottom_bar(ui, ctx);
+                });
+        }
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::central_panel(&ctx.style())
+                    .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
+            )
+            .show(ctx, |ui| match self.tab {
+                ActiveTab::Basic => self.show_tab_basic(ui, ctx),
+                ActiveTab::Smart => self.show_tab_smart(ui),
+                ActiveTab::Results => self.show_tab_results(ui, ctx),
+                ActiveTab::Cleaner => self.show_tab_cleaner(ui, ctx),
+                ActiveTab::Viewer => {
+                    let dest_p = PathBuf::from(self.dest_dir_text.trim());
+                    let shortcut = if dest_p.as_os_str().is_empty() {
+                        None
+                    } else {
+                        Some(dest_p.as_path())
+                    };
+                    self.viewer.show_ui(ui, ctx, shortcut, true);
+                }
+            });
+
+        self.show_subfolder_modal(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_settings();
+    }
+}
+
+fn combo_choice(
+    ui: &mut egui::Ui,
+    id: &str,
+    current: &mut String,
+    options: &[(&str, &str)],
+) {
+    let selected_label = options
+        .iter()
+        .find(|(k, _)| *k == current.as_str())
+        .map(|(_, v)| *v)
+        .unwrap_or(current.as_str());
+
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(selected_label)
+        .width(260.0)
+        .show_ui(ui, |ui| {
+            for (k, lbl) in options {
+                ui.selectable_value(current, (*k).to_string(), *lbl);
+            }
+        });
+}
+
+fn status_badge(item: &PlannedItem) -> (&'static str, Color32) {
+    match item.status.as_str() {
+        "done" => ("✓ Hotovo", Color32::from_rgb(21, 128, 61)),
+        "planned" => ("Originál", Color32::from_rgb(22, 101, 52)),
+        "duplicate" => match item.duplicate_type {
+            Some(MatchType::Visual) => ("Duplikát (podob.)", Color32::from_rgb(180, 83, 9)),
+            _ => ("Duplikát (přesný)", Color32::from_rgb(180, 83, 9)),
+        },
+        "skipped_dup" => ("Přeskočený dup.", Color32::from_rgb(161, 98, 7)),
+        "already_in_dest" => ("Už v cíli", Color32::from_rgb(37, 99, 235)),
+        "other_file" => ("Ostatní soubor", Color32::from_rgb(100, 116, 139)),
+        "corrupt" => ("Poškozený", Color32::from_rgb(185, 28, 28)),
+        "filtered" => ("Vyfiltrováno", Color32::from_rgb(113, 113, 122)),
+        "error" => ("Chyba", Color32::from_rgb(220, 38, 38)),
+        _ => ("Plán", Color32::GRAY),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cleaner_card(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    thumbs: &mut AsyncThumbCache,
+    title: &str,
+    accent: Color32,
+    path: &Path,
+    size_bytes: u64,
+    res: (u32, u32),
+    dt: Option<NaiveDateTime>,
+    camera: &str,
+    img_area_h: f32,
+) {
+    egui::Frame::group(ui.style())
+        .stroke(Stroke::new(1.5_f32, accent))
+        .show(ui, |ui| {
+            ui.label(RichText::new(title).color(accent).strong());
+            let avail_w = ui.available_width().max(120.0);
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(avail_w, img_area_h), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(rect, 4.0, Color32::from_rgb(22, 24, 29));
+
+            if let Some((tex, _)) = thumbs.get_or_request(path, ctx) {
+                let tsize = tex.size_vec2();
+                let scale = ((rect.width() - 8.0) / tsize.x)
+                    .min((rect.height() - 8.0) / tsize.y)
+                    .min(1.0);
+                let draw_rect = egui::Rect::from_center_size(rect.center(), tsize * scale);
+                ui.painter().image(
+                    tex.id(),
+                    draw_rect,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if is_photo_ext(&ext_lower(path)) {
+                        "Načítám náhled…"
+                    } else {
+                        "Video / bez obrazového náhledu"
+                    },
+                    egui::FontId::proportional(14.0),
+                    Color32::LIGHT_GRAY,
+                );
+            }
+
+            let fname = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            ui.label(RichText::new(fname).strong());
+            let mb = (size_bytes as f64) / (1024.0 * 1024.0);
+            let dt_s = dt
+                .map(|d| d.format("%d.%m.%Y %H:%M:%S").to_string())
+                .unwrap_or_else(|| "Neznámé datum".to_string());
+            ui.small(format!(
+                "Rozlišení: {} × {} px  |  Velikost: {mb:.2} MB  |  Datum: {dt_s}",
+                res.0, res.1
+            ));
+            if !camera.is_empty() {
+                ui.small(format!("Fotoaparát: {camera}"));
+            }
+            ui.small(path.to_string_lossy());
+        });
+}
+
+fn configure_czech_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    for cand in [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+    ] {
+        if let Ok(bytes) = fs::read(cand) {
+            fonts
+                .font_data
+                .insert("win_sans".to_owned(), FontData::from_owned(bytes).into());
+            if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
+                fam.insert(0, "win_sans".to_owned());
+            }
+            break;
+        }
+    }
+
+    if let Ok(bytes) = fs::read(r"C:\Windows\Fonts\consola.ttf") {
+        fonts
+            .font_data
+            .insert("win_mono".to_owned(), FontData::from_owned(bytes).into());
+        if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
+            fam.insert(0, "win_mono".to_owned());
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+fn apply_visual_theme(ctx: &egui::Context, dark_mode: bool) {
+    let mut visuals = if dark_mode {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    visuals.widgets.noninteractive.rounding = Rounding::same(6.0);
+    visuals.widgets.inactive.rounding = Rounding::same(6.0);
+    visuals.widgets.hovered.rounding = Rounding::same(6.0);
+    visuals.widgets.active.rounding = Rounding::same(6.0);
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    ctx.set_style(style);
+}
+
+fn load_settings_from_disk() -> AppSettings {
+    let p = FotoTridicApp::settings_file_path();
+    if let Ok(txt) = fs::read_to_string(p) {
+        if let Ok(s) = serde_json::from_str::<AppSettings>(&txt) {
+            return s;
+        }
+    }
+    AppSettings::default()
+}
