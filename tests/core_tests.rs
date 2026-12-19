@@ -5,8 +5,8 @@ use chrono::NaiveDate;
 use fototridic::albums::{extract_specific_album_name, is_generic_folder_name};
 use fototridic::cleaner::{
     action_delete_duplicate, action_delete_files_bulk, action_delete_original, action_keep_both,
-    action_separate_file_aside, action_separate_files_bulk, scan_duplicate_pairs, scan_preclean,
-    QUARANTINE_DIRNAME,
+    action_separate_file_aside, action_separate_files_bulk, action_separate_original_aside,
+    scan_duplicate_pairs, scan_preclean, QUARANTINE_DIRNAME,
 };
 use fototridic::geocoder::{OfflineGeocoder, OfflineLocation};
 use fototridic::metadata::extract_metadata;
@@ -833,4 +833,50 @@ fn test_exif_portrait_dimensions_thumbnail_override_and_device_timeshift() {
     assert_eq!(canon_item.date_source, "EXIF (posun)");
     assert_eq!(iphone_item.date_label, "2024-05-20 14:00:00");
     assert_eq!(iphone_item.date_source, "EXIF");
+}
+
+#[test]
+fn test_click_to_keep_right_duplicate_separates_left_original_aside() {
+    let tmp = TempTestDir::new("click_keep_right");
+    let root_a = tmp.path.join("disk_a");
+    let root_b = tmp.path.join("disk_b");
+
+    let left_orig = root_a.join("2024-05-01_10-00-00_orig.jpg");
+    let right_dup = root_b.join("2024-05-01_10-00-00_vybrana.jpg");
+    write_sharp_jpeg(&left_orig, 640, 480, 71);
+    fs::create_dir_all(&root_b).unwrap();
+    fs::copy(&left_orig, &right_dup).unwrap();
+    fs::write(root_a.join("2024-05-01_10-00-00_orig.xmp"), b"<xmp-orig/>").unwrap();
+
+    let scan = scan_preclean(
+        &[root_a.clone(), root_b.clone()],
+        "all",
+        "duplikáty",
+        true,
+        false,
+        5,
+        false,
+        false,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(scan.duplicate_pairs.len(), 1);
+    let pair = &scan.duplicate_pairs[0];
+    assert_eq!(pair.original_path, left_orig);
+    assert_eq!(pair.duplicate_path, right_dup);
+
+    // Simulace kliknutí na pravou fotku (ponechat pravou, levou včetně sidecaru odložit do _Vyřazené jejího vlastního kořene!)
+    let (sep_dst, kept_path) = action_separate_original_aside(pair, None, true).unwrap();
+    assert_eq!(kept_path, right_dup);
+    assert!(right_dup.exists());
+    assert!(!left_orig.exists());
+    assert!(sep_dst.exists());
+    assert!(
+        root_a
+            .join(QUARANTINE_DIRNAME)
+            .join("Duplikáty")
+            .join("2024-05-01_10-00-00_orig.xmp")
+            .exists()
+    );
 }

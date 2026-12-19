@@ -31,6 +31,7 @@ pub struct DuplicatePair {
     pub duplicate_path: PathBuf,
     pub original_path: PathBuf,
     pub dup_root: Option<PathBuf>,
+    pub orig_root: Option<PathBuf>,
     pub match_type: String,
     pub distance: u32,
     pub dup_size: u64,
@@ -375,6 +376,36 @@ pub fn action_delete_original(
         return Ok(promoted);
     }
     Ok(pair.duplicate_path.clone())
+}
+
+/// Ponechá pravou fotku (duplikát) a levou fotku (původní originál) bezpečně oddělí bokem do `_Vyřazené\Duplikáty`.
+/// Pokud byl duplikát v podsložce `duplikáty`, povýší jej do hlavní složky. Vrací `(cesta_odloženého_originálu, cesta_ponechané_fotky)`.
+pub fn action_separate_original_aside(
+    pair: &DuplicatePair,
+    custom_aside_dir: Option<&Path>,
+    multi_roots: bool,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    let orig_parent = pair
+        .original_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let root_hint = pair.orig_root.as_deref().or(pair.dup_root.as_deref());
+    let separated_dst = action_separate_file_aside(
+        &pair.original_path,
+        root_hint,
+        custom_aside_dir,
+        "Duplikáty",
+        multi_roots,
+    )?;
+
+    if pair.in_dup_subfolder && pair.duplicate_path.exists() {
+        let dup_parent = pair.duplicate_path.parent().map(|p| p.to_path_buf());
+        let promoted = move_file_with_sidecars_unique(&pair.duplicate_path, &orig_parent)?;
+        remove_dir_if_empty(dup_parent.as_deref());
+        return Ok((separated_dst, promoted));
+    }
+    Ok((separated_dst, pair.duplicate_path.clone()))
 }
 
 pub fn action_keep_both(pair: &DuplicatePair) -> std::io::Result<PathBuf> {
@@ -794,7 +825,7 @@ pub fn scan_preclean(
             });
 
             let mut dup_idx = DuplicateIndex::new(check_visual, visual_threshold);
-            let mut meta_by_path: HashMap<PathBuf, (MediaMetadata, Option<u64>)> =
+            let mut meta_by_path: HashMap<PathBuf, (MediaMetadata, Option<u64>, PathBuf)> =
                 HashMap::with_capacity(analyzed.len());
             let mut seen_dups = HashSet::new();
 
@@ -816,11 +847,15 @@ pub fn scan_preclean(
 
                 if let Some((orig, mt)) = m_opt {
                     if seen_dups.insert(it.path.clone()) {
-                        let (o_meta, o_dh) = meta_by_path
+                        let (o_meta, o_dh, o_root) = meta_by_path
                             .get(&orig.source_path)
                             .cloned()
                             .unwrap_or_else(|| {
-                                (extract_metadata(&orig.source_path, true), orig.dhash)
+                                (
+                                    extract_metadata(&orig.source_path, true),
+                                    orig.dhash,
+                                    it.root.clone(),
+                                )
                             });
                         let (lbl, dist) = if mt == MatchType::Exact {
                             ("Přesný (SHA-256)".to_string(), 0)
@@ -835,6 +870,7 @@ pub fn scan_preclean(
                             duplicate_path: it.path,
                             original_path: orig.source_path,
                             dup_root: Some(it.root),
+                            orig_root: Some(o_root),
                             match_type: lbl,
                             distance: dist,
                             dup_size: it.meta.file_size,
@@ -861,7 +897,7 @@ pub fn scan_preclean(
                         d_out,
                         false,
                     );
-                    meta_by_path.insert(it.path, (it.meta, d_out));
+                    meta_by_path.insert(it.path, (it.meta, d_out, it.root));
                 }
             }
         }
@@ -1028,6 +1064,7 @@ fn scan_dup_subfolders(
                     duplicate_path: df,
                     original_path: best_orig,
                     dup_root: Some(root_dir.to_path_buf()),
+                    orig_root: Some(root_dir.to_path_buf()),
                     match_type: m_label,
                     distance: dist,
                     dup_size: d_meta.file_size,

@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::cleaner::{
     action_delete_duplicate, action_delete_files_bulk, action_delete_original, action_keep_both,
-    action_separate_file_aside, action_separate_files_bulk, scan_preclean, BlurryPhotoItem,
-    DuplicatePair, PreCleanScanResult, QUARANTINE_DIRNAME,
+    action_separate_file_aside, action_separate_files_bulk, action_separate_original_aside,
+    scan_preclean, BlurryPhotoItem, DuplicatePair, PreCleanScanResult, QUARANTINE_DIRNAME,
 };
 use crate::duplicates::MatchType;
 use crate::geocoder::OfflineLocation;
@@ -77,6 +77,7 @@ struct AppSettings {
     cleaner_find_blurry: bool,
     cleaner_blur_threshold: f64,
     cleaner_use_recycle_bin: bool,
+    cleaner_click_discard_mode: String,
     dark_mode: bool,
 }
 
@@ -97,6 +98,7 @@ impl Default for AppSettings {
             cleaner_find_blurry: true,
             cleaner_blur_threshold: 100.0,
             cleaner_use_recycle_bin: true,
+            cleaner_click_discard_mode: "aside".to_string(),
             dark_mode: false,
         }
     }
@@ -2586,7 +2588,10 @@ impl FotoTridicApp {
         let mut act_dup = false;
         let mut act_aside = false;
         let mut act_orig = false;
+        let mut act_aside_orig = false;
         let mut act_keep = false;
+        let mut clicked_keep_left = false;
+        let mut clicked_keep_right = false;
         if !ctx.wants_keyboard_input() && !self.is_running {
             ctx.input(|i| {
                 if i.key_pressed(egui::Key::ArrowLeft) && self.cleaner_idx > 0 {
@@ -2596,6 +2601,12 @@ impl FotoTridicApp {
                     && self.cleaner_idx + 1 < self.cleaner_pairs.len()
                 {
                     self.cleaner_idx += 1;
+                }
+                if i.key_pressed(egui::Key::Num1) {
+                    clicked_keep_left = true;
+                }
+                if i.key_pressed(egui::Key::Num2) {
+                    clicked_keep_right = true;
                 }
                 if i.key_pressed(egui::Key::D) || i.key_pressed(egui::Key::Delete) {
                     act_dup = true;
@@ -2811,13 +2822,130 @@ impl FotoTridicApp {
             ui.label(RichText::new(pair.recommendation()).color(Color32::from_rgb(37, 99, 235)));
         });
 
+        // Přímá volba kliknutím na fotku: přepínač, co udělat s druhou (nevybranou) fotkou
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("👆 Rychlý výběr: klikněte přímo na fotku, kterou chcete NECHAT — druhá se:")
+                    .strong(),
+            );
+            if ui
+                .selectable_value(
+                    &mut self.settings.cleaner_click_discard_mode,
+                    "aside".to_string(),
+                    "📦 oddělí bokem (_Vyřazené)",
+                )
+                .on_hover_text("Bezpečný režim: nevybraná fotka z páru se nesmaže, ale odloží do _Vyřazené\\Duplikáty")
+                .changed()
+            {
+                self.save_settings();
+            }
+            let del_mode_lbl = if recycle {
+                "🗑 přesune do Koše"
+            } else {
+                "🗑 trvale smaže"
+            };
+            if ui
+                .selectable_value(
+                    &mut self.settings.cleaner_click_discard_mode,
+                    "delete".to_string(),
+                    del_mode_lbl,
+                )
+                .on_hover_text("Nevybraná fotka z páru se rovnou odstraní podle nastavení Koše výše")
+                .changed()
+            {
+                self.save_settings();
+            }
+            ui.weak("(klávesy: [1] = nechat levou, [2] = nechat pravou, pravé tlačítko = detail 1:1)");
+        });
+
+        ui.add_space(2.0);
+
+        let discard_verb = if self.settings.cleaner_click_discard_mode == "delete" {
+            if recycle {
+                "druhá půjde do Koše"
+            } else {
+                "druhá se trvale smaže"
+            }
+        } else {
+            "druhá se oddělí do _Vyřazené"
+        };
+        let left_hint = format!("👆 Klikni = NECHAT tuto [1] ({discard_verb})");
+        let right_hint = format!("👆 Klikni = NECHAT tuto [2] ({discard_verb})");
+
+        let mut open_dup_in_viewer: Option<PathBuf> = None;
+        let avail_h = (ui.available_height() - 115.0).max(150.0);
+        ui.columns(2, |cols| {
+            let (keep_l, view_l) = render_cleaner_card(
+                &mut cols[0],
+                ctx,
+                &mut self.thumbs,
+                "✅ ORIGINÁL (doporučeno nechat — lepší kvalita / ostrost)",
+                Color32::from_rgb(21, 128, 61),
+                &pair.original_path,
+                pair.orig_size,
+                pair.orig_res,
+                pair.orig_dt,
+                &pair.orig_camera,
+                avail_h,
+                Some(&left_hint),
+            );
+            if keep_l {
+                clicked_keep_left = true;
+            }
+            if view_l {
+                open_dup_in_viewer = Some(pair.original_path.clone());
+            }
+
+            let (keep_r, view_r) = render_cleaner_card(
+                &mut cols[1],
+                ctx,
+                &mut self.thumbs,
+                "⚠ DUPLIKÁT (nebo klikněte sem, pokud chcete nechat tuto)",
+                Color32::from_rgb(180, 83, 9),
+                &pair.duplicate_path,
+                pair.dup_size,
+                pair.dup_res,
+                pair.dup_dt,
+                &pair.dup_camera,
+                avail_h,
+                Some(&right_hint),
+            );
+            if keep_r {
+                clicked_keep_right = true;
+            }
+            if view_r {
+                open_dup_in_viewer = Some(pair.duplicate_path.clone());
+            }
+        });
+
+        if let Some(vp) = open_dup_in_viewer {
+            if vp.exists() && is_photo_ext(&ext_lower(&vp)) {
+                self.viewer.open_file(&vp, ctx);
+                self.tab = ActiveTab::Viewer;
+                return;
+            }
+        }
+
+        if clicked_keep_left {
+            if self.settings.cleaner_click_discard_mode == "delete" {
+                act_dup = true;
+            } else {
+                act_aside = true;
+            }
+        } else if clicked_keep_right {
+            if self.settings.cleaner_click_discard_mode == "delete" {
+                act_orig = true;
+            } else {
+                act_aside_orig = true;
+            }
+        }
+
         if act_dup {
             match action_delete_duplicate(&pair, recycle) {
                 Ok(()) => {
                     self.cleaner_pairs.remove(self.cleaner_idx);
                     self.cleaner_scored_photos.retain(|it| it.path.exists());
-                    self.cleaner_status = "Duplikát odstraněn.".to_string();
-                    return;
+                    self.cleaner_status = "Ponechána levá fotka (pravý duplikát odstraněn).".to_string();
                 }
                 Err(e) => self.cleaner_status = format!("Chyba: {e}"),
             }
@@ -2832,21 +2960,42 @@ impl FotoTridicApp {
                 Ok(dst) => {
                     self.cleaner_pairs.remove(self.cleaner_idx);
                     self.cleaner_scored_photos.retain(|it| it.path.exists());
-                    self.cleaner_status = format!("Duplikát oddělen do {}", dst.display());
-                    return;
+                    self.cleaner_status =
+                        format!("Ponechána levá fotka (druhá oddělena do {}).", dst.display());
                 }
                 Err(e) => self.cleaner_status = format!("Chyba: {e}"),
             }
-        } else if act_orig {
+        } else if act_orig || act_aside_orig {
             let old_orig_key = norm_path_key(&pair.original_path);
             let old_dup_key = norm_path_key(&pair.duplicate_path);
-            match action_delete_original(&pair, recycle) {
-                Ok(surviving_orig) => {
+            let res = if act_aside_orig {
+                action_separate_original_aside(&pair, aside_opt.as_deref(), multi_roots)
+                    .map(|(sep_dst, surv)| {
+                        (
+                            surv,
+                            format!(
+                                "Ponechána pravá fotka (původní levá oddělena do {}).",
+                                sep_dst.display()
+                            ),
+                        )
+                    })
+            } else {
+                action_delete_original(&pair, recycle).map(|surv| {
+                    (
+                        surv,
+                        "Ponechána pravá fotka (původní levá odstraněna).".to_string(),
+                    )
+                })
+            };
+
+            match res {
+                Ok((surviving_orig, msg)) => {
                     self.cleaner_pairs.remove(self.cleaner_idx);
-                    // Pokud byl smazaný originál sdílený ještě s dalšími kopiemi (3+ duplikáty), přesměrovat je na nový přeživší originál!
+                    // Pokud byl původní originál sdílený ještě s dalšími kopiemi (3+ duplikáty), přesměrovat je na nově vybranou fotku!
                     for rem in &mut self.cleaner_pairs {
                         if norm_path_key(&rem.original_path) == old_orig_key {
                             rem.original_path = surviving_orig.clone();
+                            rem.orig_root = pair.dup_root.clone();
                             rem.orig_size = pair.dup_size;
                             rem.orig_res = pair.dup_res;
                             rem.orig_dt = pair.dup_dt;
@@ -2859,9 +3008,7 @@ impl FotoTridicApp {
                         }
                     }
                     self.cleaner_scored_photos.retain(|it| it.path.exists());
-                    self.cleaner_status =
-                        "Originál odstraněn, duplikát ponechán.".to_string();
-                    return;
+                    self.cleaner_status = msg;
                 }
                 Err(e) => self.cleaner_status = format!("Chyba: {e}"),
             }
@@ -2870,43 +3017,10 @@ impl FotoTridicApp {
                 Ok(_) => {
                     self.cleaner_pairs.remove(self.cleaner_idx);
                     self.cleaner_status = "Oba soubory ponechány.".to_string();
-                    return;
                 }
                 Err(e) => self.cleaner_status = format!("Chyba: {e}"),
             }
         }
-
-        ui.add_space(4.0);
-
-        let avail_h = (ui.available_height() - 105.0).max(150.0);
-        ui.columns(2, |cols| {
-            render_cleaner_card(
-                &mut cols[0],
-                ctx,
-                &mut self.thumbs,
-                "✅ ORIGINÁL (ponechá se — lepší kvalita / ostrost)",
-                Color32::from_rgb(21, 128, 61),
-                &pair.original_path,
-                pair.orig_size,
-                pair.orig_res,
-                pair.orig_dt,
-                &pair.orig_camera,
-                avail_h,
-            );
-            render_cleaner_card(
-                &mut cols[1],
-                ctx,
-                &mut self.thumbs,
-                "⚠ DUPLIKÁT (k odstranění / oddělení)",
-                Color32::from_rgb(180, 83, 9),
-                &pair.duplicate_path,
-                pair.dup_size,
-                pair.dup_res,
-                pair.dup_dt,
-                &pair.dup_camera,
-                avail_h,
-            );
-        });
     }
 
     fn show_cleaner_blurry_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -3312,7 +3426,7 @@ impl FotoTridicApp {
             };
 
             let avail_h = (ui.available_height() - 95.0).max(150.0);
-            render_cleaner_card(
+            let (_, view_blur) = render_cleaner_card(
                 ui,
                 ctx,
                 &mut self.thumbs,
@@ -3328,7 +3442,11 @@ impl FotoTridicApp {
                 current_item.capture_dt,
                 &current_item.camera,
                 avail_h,
+                None,
             );
+            if view_blur && !current_item.is_corrupt && current_item.path.exists() {
+                open_viewer_path = Some(current_item.path.clone());
+            }
         });
 
         if let Some(p) = open_viewer_path {
@@ -3522,14 +3640,32 @@ fn render_cleaner_card(
     dt: Option<NaiveDateTime>,
     camera: &str,
     img_area_h: f32,
-) {
+    click_to_keep_hint: Option<&str>,
+) -> (bool, bool) {
+    let mut clicked_keep = false;
+    let mut open_viewer = false;
+
     egui::Frame::group(ui.style())
         .stroke(Stroke::new(1.5_f32, accent))
         .show(ui, |ui| {
-            ui.label(RichText::new(title).color(accent).strong());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).color(accent).strong());
+                if is_photo_ext(&ext_lower(path)) && path.exists() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("🔍 1:1")
+                            .on_hover_text("Otevřít v Prohlížeči fotek s přiblížením kolečkem (nebo klikněte pravým tlačítkem na fotku)")
+                            .clicked()
+                        {
+                            open_viewer = true;
+                        }
+                    });
+                }
+            });
+
             let avail_w = ui.available_width().max(120.0);
-            let (rect, _) =
-                ui.allocate_exact_size(Vec2::new(avail_w, img_area_h), egui::Sense::hover());
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(avail_w, img_area_h), egui::Sense::click());
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, 4.0, Color32::from_rgb(22, 24, 29));
 
@@ -3559,6 +3695,64 @@ fn render_cleaner_card(
                 );
             }
 
+            if let Some(hint) = click_to_keep_hint {
+                let is_hov = resp.hovered();
+                if is_hov {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    painter.rect(
+                        rect,
+                        Rounding::same(4.0),
+                        Color32::from_rgba_unmultiplied(34, 197, 94, 18),
+                        Stroke::new(3.0_f32, Color32::from_rgb(34, 197, 94)),
+                    );
+                }
+
+                let badge_text = if is_hov {
+                    format!("✓ {hint}")
+                } else {
+                    "👆 Kliknutím NECHAT tuto fotku".to_string()
+                };
+                let galley = painter.layout_no_wrap(
+                    badge_text,
+                    egui::FontId::proportional(if is_hov { 13.5 } else { 12.0 }),
+                    Color32::WHITE,
+                );
+                let pad = Vec2::new(10.0, 5.0);
+                let bsize = galley.size() + pad * 2.0;
+                let bpos = egui::Pos2::new(
+                    rect.center().x - bsize.x * 0.5,
+                    (rect.bottom() - bsize.y - 8.0).max(rect.top() + 4.0),
+                );
+                let brect = egui::Rect::from_min_size(bpos, bsize);
+                painter.rect(
+                    brect,
+                    Rounding::same(6.0),
+                    if is_hov {
+                        Color32::from_rgba_unmultiplied(21, 128, 61, 235)
+                    } else {
+                        Color32::from_rgba_unmultiplied(15, 23, 42, 195)
+                    },
+                    Stroke::new(
+                        1.0_f32,
+                        if is_hov {
+                            Color32::from_rgb(74, 222, 128)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 45)
+                        },
+                    ),
+                );
+                painter.galley(bpos + pad, galley, Color32::WHITE);
+
+                if resp.clicked() {
+                    clicked_keep = true;
+                }
+                if resp.secondary_clicked() {
+                    open_viewer = true;
+                }
+            } else if resp.double_clicked() || resp.secondary_clicked() {
+                open_viewer = true;
+            }
+
             let fname = path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -3577,6 +3771,8 @@ fn render_cleaner_card(
             }
             ui.small(path.to_string_lossy());
         });
+
+    (clicked_keep, open_viewer)
 }
 
 fn configure_czech_fonts(ctx: &egui::Context) {
