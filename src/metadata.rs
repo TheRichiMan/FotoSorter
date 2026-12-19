@@ -12,7 +12,10 @@ use exif::{In, Reader as ExifReader, Tag, Value};
 use image::GrayImage;
 use regex::Regex;
 
-use crate::duplicates::dhash_from_gray;
+use crate::duplicates::{
+    compute_full_sha256_from_bytes, compute_partial_hash, compute_partial_hash_from_bytes,
+    dhash_from_gray,
+};
 use crate::wic_win32::decode_gray_from_bytes_or_path;
 
 pub const RAW_EXTENSIONS: &[&str] = &[
@@ -898,7 +901,7 @@ pub fn extract_and_analyze_single_pass(
     };
 
     let mut parsed = parse_exif_from_bytes(&bytes);
-    let max_decode_side = if compute_blur { 512 } else { 96 };
+    let max_decode_side = if compute_blur { 1024 } else { 96 };
 
     let mut is_corrupt = false;
     let mut sharp_score: Option<f64> = None;
@@ -918,7 +921,11 @@ pub fn extract_and_analyze_single_pass(
             }
         }
         None => {
-            is_corrupt = true;
+            // Pokud na Windows chybí volitelný HEIF kodek pro .heic/.heif, ale soubor má platnou ISO ftyp hlavičku, neoznačovat falešně za poškozený
+            let valid_heic_header = matches!(ext.as_str(), "heic" | "heif")
+                && bytes.len() > 32
+                && &bytes[4..8] == b"ftyp";
+            is_corrupt = !valid_heic_header;
         }
     }
 
@@ -950,4 +957,165 @@ pub fn extract_and_analyze_single_pass(
     );
 
     (meta, is_corrupt, sharp_score, dhash_val)
+}
+
+/// Specializovaná jednoprůchodová analýza pro Předčištění:
+/// Přečte soubor z disku POUZE JEDNOU a z téhož RAM bufferu spočítá EXIF, 1024px ostrost,
+/// 64bit dHash I přesné hashe (partial + SHA-256, pokud existuje kolize velikosti), takže na USB disku
+/// nedochází k žádnému druhému čtení ani zamrznutí na 100 %!
+pub fn extract_and_analyze_for_preclean(
+    path: &Path,
+    known_size: u64,
+    known_mtime_secs: Option<i64>,
+    compute_blur: bool,
+    compute_visual_hash: bool,
+    has_size_collision: bool,
+) -> (
+    MediaMetadata,
+    bool,
+    Option<f64>,
+    Option<u64>,
+    Option<String>,
+    Option<String>,
+) {
+    let ext = ext_lower(path);
+    let is_video = is_video_ext(&ext);
+    let is_raw = is_raw_ext(&ext);
+    let is_raster = is_raster_ext(&ext);
+
+    let need_pixels = is_raster && (compute_blur || compute_visual_hash);
+
+    if !need_pixels {
+        let (meta, is_corrupt, sharp, dhash) = extract_and_analyze_single_pass(
+            path,
+            true,
+            Some(known_size),
+            known_mtime_secs,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+        );
+        let partial_h = if has_size_collision && known_size > 0 {
+            compute_partial_hash(path, known_size).ok()
+        } else {
+            None
+        };
+        return (meta, is_corrupt, sharp, dhash, partial_h, None);
+    }
+
+    if known_size == 0 {
+        let meta = finalize_fallbacks(
+            path.to_path_buf(),
+            is_video,
+            is_raw,
+            0,
+            known_mtime_secs,
+            None,
+            "Bez data".to_string(),
+            None,
+            0,
+            0,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            true,
+            false,
+            None,
+            false,
+        );
+        return (meta, true, None, None, None, None);
+    }
+
+    let Ok(bytes) = fs::read(path) else {
+        let meta = finalize_fallbacks(
+            path.to_path_buf(),
+            false,
+            is_raw,
+            known_size,
+            known_mtime_secs,
+            None,
+            "Bez data".to_string(),
+            None,
+            0,
+            0,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            true,
+            false,
+            None,
+            false,
+        );
+        return (meta, true, None, None, None, None);
+    };
+
+    let (partial_h, full_h) = if has_size_collision {
+        (
+            Some(compute_partial_hash_from_bytes(&bytes)),
+            Some(compute_full_sha256_from_bytes(&bytes)),
+        )
+    } else {
+        (None, None)
+    };
+
+    let mut parsed = parse_exif_from_bytes(&bytes);
+    let max_decode_side = if compute_blur { 1024 } else { 96 };
+    let mut is_corrupt = false;
+    let mut sharp_score: Option<f64> = None;
+    let mut dhash_val: Option<u64> = None;
+
+    match decode_gray_from_bytes_or_path(&bytes, path, parsed.orientation, max_decode_side) {
+        Some((gray, ow, oh)) => {
+            if parsed.width == 0 || parsed.height == 0 {
+                parsed.width = ow;
+                parsed.height = oh;
+            }
+            if compute_visual_hash {
+                dhash_val = Some(dhash_from_gray(&gray));
+            }
+            if compute_blur {
+                sharp_score = compute_laplacian_variance(&gray);
+            }
+        }
+        None => {
+            let valid_heic_header = matches!(ext.as_str(), "heic" | "heif")
+                && bytes.len() > 32
+                && &bytes[4..8] == b"ftyp";
+            is_corrupt = !valid_heic_header;
+        }
+    }
+
+    let date_source = if parsed.dt.is_some() {
+        "EXIF".to_string()
+    } else {
+        "Bez data".to_string()
+    };
+
+    let meta = finalize_fallbacks(
+        path.to_path_buf(),
+        false,
+        is_raw,
+        bytes.len() as u64,
+        known_mtime_secs,
+        parsed.dt,
+        date_source,
+        parsed.gps,
+        parsed.width,
+        parsed.height,
+        parsed.make,
+        parsed.model,
+        parsed.software,
+        parsed.user_comment,
+        true,
+        false,
+        None,
+        false,
+    );
+
+    (meta, is_corrupt, sharp_score, dhash_val, partial_h, full_h)
 }

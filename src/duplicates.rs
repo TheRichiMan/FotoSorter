@@ -42,6 +42,25 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     s
 }
 
+pub fn compute_partial_hash_from_bytes(bytes: &[u8]) -> String {
+    let file_size = bytes.len() as u64;
+    let mut hasher = Sha256::new();
+    hasher.update(file_size.to_string().as_bytes());
+    let head_len = bytes.len().min(PARTIAL_CHUNK_SIZE as usize);
+    hasher.update(&bytes[..head_len]);
+    if file_size > PARTIAL_CHUNK_SIZE * 2 {
+        let tail_start = bytes.len() - (PARTIAL_CHUNK_SIZE as usize);
+        hasher.update(&bytes[tail_start..]);
+    }
+    bytes_to_hex(&hasher.finalize())
+}
+
+pub fn compute_full_sha256_from_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    bytes_to_hex(&hasher.finalize())
+}
+
 pub fn compute_partial_hash(path: &Path, file_size: u64) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(file_size.to_string().as_bytes());
@@ -177,8 +196,32 @@ impl DuplicateIndex {
         Option<String>,
         Option<u64>,
     ) {
+        self.find_match_with_hashes(
+            path,
+            file_size,
+            is_video,
+            precomputed_dhash,
+            precomputed_partial,
+            None,
+        )
+    }
+
+    pub fn find_match_with_hashes(
+        &mut self,
+        path: &Path,
+        file_size: u64,
+        is_video: bool,
+        precomputed_dhash: Option<u64>,
+        precomputed_partial: Option<String>,
+        precomputed_full: Option<String>,
+    ) -> (
+        Option<(IndexedOriginal, MatchType)>,
+        Option<String>,
+        Option<String>,
+        Option<u64>,
+    ) {
         let mut partial_h = precomputed_partial;
-        let mut full_h: Option<String> = None;
+        let mut full_h: Option<String> = precomputed_full;
         let mut dh = precomputed_dhash;
 
         // 1) Přesný duplikát (velikost -> 64KB head+tail -> plný SHA-256)

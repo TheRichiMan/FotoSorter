@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::UNIX_EPOCH;
 
 use chrono::NaiveDateTime;
 use rayon::prelude::*;
@@ -16,7 +17,7 @@ use crate::duplicates::{
 };
 use crate::geocoder::sanitize_folder_name;
 use crate::metadata::{
-    ext_lower, extract_and_analyze_single_pass, extract_metadata, find_sidecars_for_media,
+    ext_lower, extract_and_analyze_for_preclean, extract_metadata, find_sidecars_for_media,
     is_photo_ext, is_raster_ext, is_video_ext, MediaMetadata,
 };
 use crate::smart_features::norm_path_key;
@@ -444,7 +445,7 @@ pub fn scan_preclean(
 
     // Režim "all" (nebo když chceme zároveň najít rozmazané fotky): nasbírat všechny soubory napříč všemi složkami
     let skip_aside = custom_aside_dir.filter(|p| !p.as_os_str().is_empty());
-    let mut all_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut all_files: Vec<(PathBuf, PathBuf, u64, Option<i64>)> = Vec::new();
     let mut seen_files = HashSet::new();
 
     for r in &clean_roots {
@@ -485,7 +486,30 @@ pub fn scan_preclean(
                     let ext = ext_lower(&p);
                     if is_photo_ext(&ext) || (include_videos && is_video_ext(&ext)) {
                         if seen_files.insert(norm_path_key(&p)) {
-                            all_files.push((p, r.clone()));
+                            let (sz, mt) = match e.metadata() {
+                                Ok(md) => {
+                                    let m = md
+                                        .modified()
+                                        .ok()
+                                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                        .map(|d| d.as_secs() as i64);
+                                    (md.len(), m)
+                                }
+                                Err(_) => (0, None),
+                            };
+                            all_files.push((p, r.clone(), sz, mt));
+                            if all_files.len() % 250 == 0 {
+                                if let Some(cb) = progress_cb {
+                                    cb(
+                                        0,
+                                        0,
+                                        &format!(
+                                            "Prohledávání podsložek (nalezeno {} souborů)…",
+                                            all_files.len()
+                                        ),
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -503,6 +527,16 @@ pub fn scan_preclean(
             .cmp(&b.0.to_string_lossy().to_lowercase())
     });
 
+    // Předfiltr velikostí: 90 % souborů má unikátní velikost v bajtech a nikdy nepotřebuje SHA-256!
+    let mut size_freq: HashMap<u64, usize> = HashMap::with_capacity(all_files.len());
+    if find_duplicates {
+        for &(_, _, sz, _) in &all_files {
+            if sz > 0 {
+                *size_freq.entry(sz).or_insert(0) += 1;
+            }
+        }
+    }
+
     let total = all_files.len();
     let done_cnt = AtomicUsize::new(0);
     let dup_l = dup_folder_name.trim().to_lowercase();
@@ -516,19 +550,21 @@ pub fn scan_preclean(
         is_corrupt: bool,
         sharpness: Option<f64>,
         dhash: Option<u64>,
+        partial_h: Option<String>,
+        full_h: Option<String>,
         in_dup: bool,
     }
 
-    // Jednoprůchodová paralelní SIMD analýza na všech jádrech CPU!
+    // Jednoprůchodová paralelní SIMD analýza na všech jádrech CPU (včetně SHA-256 přímo z paměti bez druhého čtení z disku!)
     let mut analyzed: Vec<AnalyzedCleanItem> = all_files
         .into_par_iter()
-        .map(|(p, root)| {
+        .map(|(p, root, sz, mtime)| {
             if is_cancelled() {
                 let dummy = MediaMetadata {
                     path: p.clone(),
                     is_video: false,
                     is_raw: false,
-                    file_size: 0,
+                    file_size: sz,
                     capture_dt: None,
                     date_source: String::new(),
                     gps: None,
@@ -547,22 +583,24 @@ pub fn scan_preclean(
                     is_corrupt: false,
                     sharpness: None,
                     dhash: None,
+                    partial_h: None,
+                    full_h: None,
                     in_dup: false,
                 };
             }
 
-            let (meta, is_corrupt, sharpness, dhash) = extract_and_analyze_single_pass(
-                &p,
-                true,
-                None,
-                None,
-                find_blurry,
-                find_blurry,
-                want_vis_hash,
-                false,
-                None,
-                false,
-            );
+            let has_size_collision =
+                find_duplicates && size_freq.get(&sz).copied().unwrap_or(0) >= 2;
+
+            let (meta, is_corrupt, sharpness, dhash, partial_h, full_h) =
+                extract_and_analyze_for_preclean(
+                    &p,
+                    sz,
+                    mtime,
+                    find_blurry,
+                    want_vis_hash,
+                    has_size_collision,
+                );
 
             let in_dup = p.ancestors().skip(1).any(|a| {
                 a.file_name()
@@ -588,6 +626,8 @@ pub fn scan_preclean(
                 is_corrupt,
                 sharpness,
                 dhash,
+                partial_h,
+                full_h,
                 in_dup,
             }
         })
@@ -595,6 +635,69 @@ pub fn scan_preclean(
 
     if is_cancelled() {
         return PreCleanScanResult::default();
+    }
+
+    // Pokud zbývají velká videa / RAW soubory, které se shodují jak velikostí, tak 128KB partial hashem,
+    // dopočítat jejich plný SHA-256 PARALELNĚ (nikdy ne jednovláknově po dosažení 100 %!)
+    if find_duplicates {
+        let mut partial_freq: HashMap<(u64, String), usize> = HashMap::new();
+        for it in &analyzed {
+            if let Some(ref ph) = it.partial_h {
+                *partial_freq
+                    .entry((it.meta.file_size, ph.clone()))
+                    .or_insert(0) += 1;
+            }
+        }
+        let need_full_indices: Vec<usize> = analyzed
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| {
+                it.full_h.is_none()
+                    && it
+                        .partial_h
+                        .as_ref()
+                        .map(|ph| {
+                            partial_freq
+                                .get(&(it.meta.file_size, ph.clone()))
+                                .copied()
+                                .unwrap_or(0)
+                                >= 2
+                        })
+                        .unwrap_or(false)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        if !need_full_indices.is_empty() {
+            let v_tot = need_full_indices.len();
+            let v_done = AtomicUsize::new(0);
+            let computed_full: Vec<(usize, Option<String>)> = need_full_indices
+                .into_par_iter()
+                .map(|idx| {
+                    if is_cancelled() {
+                        return (idx, None);
+                    }
+                    let p = &analyzed[idx].path;
+                    let fh = compute_full_sha256(p).ok();
+                    let d = v_done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(cb) = progress_cb {
+                        let fname = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        cb(
+                            d,
+                            v_tot,
+                            &format!("Ověřování velkých binárních duplikátů: {fname}"),
+                        );
+                    }
+                    (idx, fh)
+                })
+                .collect();
+            for (idx, fh) in computed_full {
+                analyzed[idx].full_h = fh;
+            }
+        }
     }
 
     // 1) Sestavit seznam ohodnocených fotek podle ostrosti (od nejhorší po nejostřejší)
@@ -696,12 +799,13 @@ pub fn scan_preclean(
                 if it.is_corrupt {
                     continue;
                 }
-                let (m_opt, ph, fh, d_out) = dup_idx.find_match(
+                let (m_opt, ph, fh, d_out) = dup_idx.find_match_with_hashes(
                     &it.path,
                     it.meta.file_size,
                     it.meta.is_video,
                     it.dhash,
-                    None,
+                    it.partial_h,
+                    it.full_h,
                 );
 
                 if let Some((orig, mt)) = m_opt {

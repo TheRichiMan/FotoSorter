@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -30,7 +30,8 @@ use crate::metadata::{ext_lower, is_photo_ext};
 use crate::smart_features::norm_path_key;
 use crate::sorter::{
     build_relative_folder, export_plan_to_csv, format_desired_filename, format_eta_cz,
-    parse_user_date, undo_last_run, PhotoSorter, PlannedItem, ProgressInfo, SortConfig, SortStats,
+    parse_user_date, undo_last_run, EtaEstimator, PhotoSorter, PlannedItem, ProgressInfo,
+    SortConfig, SortStats,
 };
 use crate::viewer::PhotoViewerState;
 use crate::wic_win32::decode_rgba_for_viewer;
@@ -87,7 +88,7 @@ impl Default for AppSettings {
             cleaner_check_visual: true,
             cleaner_visual_threshold: 5,
             cleaner_find_blurry: true,
-            cleaner_blur_threshold: 65.0,
+            cleaner_blur_threshold: 100.0,
             cleaner_use_recycle_bin: true,
             dark_mode: false,
         }
@@ -111,10 +112,16 @@ enum WorkerEvent {
         current: usize,
         total: usize,
         label: String,
+        eta_seconds: Option<f64>,
+        speed_items_per_sec: Option<f64>,
     },
     CleanerFinished {
         result: PreCleanScanResult,
         elapsed_secs: f64,
+        cancelled: bool,
+        auto_separated: bool,
+        auto_moved_dups: usize,
+        auto_moved_blurry: usize,
     },
 }
 
@@ -247,6 +254,8 @@ pub struct FotoTridicApp {
     cleaner_scored_photos: Vec<BlurryPhotoItem>,
     cleaner_blur_idx: usize,
     cleaner_total_scanned: usize,
+    cleaner_finished_once: bool,
+    cleaner_last_cancelled: bool,
     cleaner_status: String,
 
     // GPU Prohlížeč fotek (záložka 5)
@@ -298,6 +307,8 @@ impl FotoTridicApp {
             cleaner_scored_photos: Vec::new(),
             cleaner_blur_idx: 0,
             cleaner_total_scanned: 0,
+            cleaner_finished_once: false,
+            cleaner_last_cancelled: false,
             cleaner_status: String::new(),
             viewer: PhotoViewerState::new(),
             subfolder_modal: None,
@@ -518,11 +529,10 @@ impl FotoTridicApp {
         });
     }
 
-    fn start_cleaner_scan(&mut self, ctx: &egui::Context) {
+    fn start_cleaner_scan(&mut self, auto_separate: bool, ctx: &egui::Context) {
         if self.is_running {
             return;
         }
-        // Migrace případné starší jedné cesty nebo automatické převzetí zdrojových složek
         if self.settings.cleaner_dirs.is_empty() {
             if !self.settings.cleaner_dir_text.trim().is_empty() {
                 let p = PathBuf::from(self.settings.cleaner_dir_text.trim());
@@ -551,27 +561,30 @@ impl FotoTridicApp {
             .collect();
         if roots.is_empty() {
             self.cleaner_status =
-                "Přidejte alespoň jednu složku ke kontrole (nebo klikněte na „Načíst zdrojové složky“)."
+                "Přidejte alespoň jednu složku ke kontrole (nebo klikněte na „Načíst zdrojové z 1. záložky“)."
                     .to_string();
             return;
         }
         if !self.settings.cleaner_find_duplicates && !self.settings.cleaner_find_blurry {
             self.cleaner_status =
-                "Zaškrtněte alespoň jednu volbu: Hledat duplikáty nebo Hledat rozmazané fotky."
+                "Zaškrtněte alespoň jednu volbu: Duplikáty nebo Rozmazané a vadné."
                     .to_string();
             return;
         }
         self.save_settings();
 
         self.is_running = true;
+        self.cleaner_finished_once = false;
+        self.cleaner_last_cancelled = false;
         self.cleaner_pairs.clear();
         self.cleaner_idx = 0;
         self.cleaner_scored_photos.clear();
         self.cleaner_blur_idx = 0;
         self.cleaner_total_scanned = 0;
-        self.cleaner_status = format!("Analyzuji {} složek…", roots.len());
-        self.progress_fraction = 0.0;
-        self.progress_headline = "Skenování duplikátů a ostrosti fotek…".to_string();
+        self.cleaner_status = format!("Spuštěno prohledávání {} složek…", roots.len());
+        self.progress_fraction = 0.02;
+        self.progress_headline = "Prohledávání podsložek…".to_string();
+        self.progress_detail.clear();
         self.progress_eta_speed.clear();
 
         let mode = self.settings.cleaner_mode.clone();
@@ -580,7 +593,9 @@ impl FotoTridicApp {
         let check_vis = self.settings.cleaner_check_visual;
         let vis_th = self.settings.cleaner_visual_threshold;
         let find_blur = self.settings.cleaner_find_blurry;
+        let blur_th = self.settings.cleaner_blur_threshold;
         let inc_vid = self.settings.config.include_videos;
+        let multi_roots = roots.len() > 1;
         let aside_opt = if self.settings.cleaner_aside_dir_text.trim().is_empty() {
             None
         } else {
@@ -596,16 +611,33 @@ impl FotoTridicApp {
             let t0 = Instant::now();
             let tx_p = tx.clone();
             let ctx_p = ctx_clone.clone();
+            let eta_state = Mutex::new((EtaEstimator::new(0), 0usize));
+
             let prog_cb = move |cur: usize, tot: usize, lbl: &str| {
+                let (eta_seconds, speed_items_per_sec) = if tot > 0 {
+                    if let Ok(mut guard) = eta_state.lock() {
+                        if guard.1 != tot {
+                            guard.0.reset(tot);
+                            guard.1 = tot;
+                        }
+                        guard.0.update(cur)
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
                 let _ = tx_p.send(WorkerEvent::CleanerProgress {
                     current: cur,
                     total: tot,
                     label: lbl.to_string(),
+                    eta_seconds,
+                    speed_items_per_sec,
                 });
                 ctx_p.request_repaint();
             };
 
-            let result = scan_preclean(
+            let mut result = scan_preclean(
                 &roots,
                 &mode,
                 &dup_folder,
@@ -618,11 +650,77 @@ impl FotoTridicApp {
                 Some(&cancel),
                 Some(&prog_cb),
             );
+
+            let mut auto_moved_dups = 0usize;
+            let mut auto_moved_blurry = 0usize;
+            let cancelled = cancel.load(Ordering::Relaxed);
+
+            if auto_separate && !cancelled {
+                let dup_items: Vec<(PathBuf, Option<PathBuf>)> = result
+                    .duplicate_pairs
+                    .drain(..)
+                    .map(|p| (p.duplicate_path, p.dup_root))
+                    .collect();
+                if !dup_items.is_empty() {
+                    let _ = tx.send(WorkerEvent::CleanerProgress {
+                        current: 0,
+                        total: dup_items.len(),
+                        label: format!("Odděluji {} duplikátů bokem do _Vyřazené…", dup_items.len()),
+                        eta_seconds: None,
+                        speed_items_per_sec: None,
+                    });
+                    ctx_clone.request_repaint();
+                    let (moved, _, _) = action_separate_files_bulk(
+                        &dup_items,
+                        aside_opt.as_deref(),
+                        "Duplikáty",
+                        multi_roots,
+                    );
+                    auto_moved_dups = moved;
+                }
+
+                // Odebrat soubory, které už byly přesunuty jako duplikáty, a oddělit rozmazané / poškozené
+                let mut kept_scored = Vec::with_capacity(result.scored_photos.len());
+                for it in result.scored_photos {
+                    if !it.path.exists() {
+                        continue;
+                    }
+                    if it.is_corrupt || it.sharpness < blur_th {
+                        let cat = if it.is_corrupt {
+                            "Poškozené"
+                        } else {
+                            "Rozmazané"
+                        };
+                        if action_separate_file_aside(
+                            &it.path,
+                            Some(&it.root_dir),
+                            aside_opt.as_deref(),
+                            cat,
+                            multi_roots,
+                        )
+                        .is_ok()
+                        {
+                            auto_moved_blurry += 1;
+                            continue;
+                        }
+                    }
+                    kept_scored.push(it);
+                }
+                result.scored_photos = kept_scored;
+            }
+
             let elapsed = t0.elapsed().as_secs_f64();
             let _ = tx.send(WorkerEvent::CleanerFinished {
                 result,
                 elapsed_secs: elapsed,
+                cancelled,
+                auto_separated: auto_separate,
+                auto_moved_dups,
+                auto_moved_blurry,
             });
+            ctx_clone.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
             ctx_clone.request_repaint();
         });
     }
@@ -723,40 +821,81 @@ impl FotoTridicApp {
                     current,
                     total,
                     label,
+                    eta_seconds,
+                    speed_items_per_sec,
                 } => {
                     self.progress_fraction = if total > 0 {
-                        (current as f32 / total as f32).clamp(0.0, 1.0)
+                        // Max 99 % během čtení, aby 100 % naskočilo až ve chvíli, kdy je VŠE skutečně hotové!
+                        ((current as f32 / total as f32) * 0.99).clamp(0.01, 0.99)
                     } else {
-                        0.2
+                        0.05
                     };
-                    self.progress_headline =
-                        format!("Analýza duplikátů a ostrosti ({current} / {total})");
-                    self.progress_detail = label;
+                    self.progress_headline = if total > 0 {
+                        format!("Analýza duplikátů a ostrosti ({current} / {total})")
+                    } else {
+                        label.clone()
+                    };
+                    self.progress_detail = if total > 0 { label } else { String::new() };
+
+                    let mut parts = Vec::new();
+                    let eta_txt = format_eta_cz(eta_seconds);
+                    if !eta_txt.is_empty() {
+                        parts.push(eta_txt);
+                    }
+                    if let Some(spd) = speed_items_per_sec {
+                        if spd >= 0.1 {
+                            parts.push(format!("{spd:.0} soub./s"));
+                        }
+                    }
+                    self.progress_eta_speed = parts.join("  •  ");
                 }
                 WorkerEvent::CleanerFinished {
                     result,
                     elapsed_secs,
+                    cancelled,
+                    auto_separated,
+                    auto_moved_dups,
+                    auto_moved_blurry,
                 } => {
                     self.is_running = false;
-                    self.progress_fraction = 1.0;
+                    self.cleaner_finished_once = !cancelled;
+                    self.cleaner_last_cancelled = cancelled;
+                    self.progress_fraction = if cancelled { 0.0 } else { 1.0 };
+                    self.progress_eta_speed = format!("hotovo za {elapsed_secs:.1} s");
                     self.cleaner_total_scanned = result.total_scanned;
                     self.cleaner_pairs = result.duplicate_pairs;
                     self.cleaner_idx = 0;
                     self.cleaner_scored_photos = result.scored_photos;
                     self.cleaner_blur_idx = 0;
-                    let dup_cnt = self.cleaner_pairs.len();
-                    let blur_cnt = self.active_blurry_count();
-                    if dup_cnt == 0 && blur_cnt > 0 {
-                        self.cleaner_subview = CleanerSubView::Blurry;
-                    } else if dup_cnt > 0 && !self.settings.cleaner_find_blurry {
-                        self.cleaner_subview = CleanerSubView::Duplicates;
+
+                    if cancelled {
+                        self.cleaner_status = "Předčištění bylo zastaveno uživatelem.".to_string();
+                        self.progress_headline = self.cleaner_status.clone();
+                        self.progress_detail.clear();
+                    } else if auto_separated {
+                        self.cleaner_status = format!(
+                            "DOKONČENO za {elapsed_secs:.1} s (prohledáno {} souborů) — rovnou odděleno bokem do _Vyřazené: {auto_moved_dups} duplikátů a {auto_moved_blurry} rozmazaných/vadných fotek!",
+                            self.cleaner_total_scanned
+                        );
+                        self.progress_headline = self.cleaner_status.clone();
+                        self.progress_detail.clear();
+                        self.status_banner = Some((self.cleaner_status.clone(), false));
+                    } else {
+                        let dup_cnt = self.cleaner_pairs.len();
+                        let blur_cnt = self.active_blurry_count();
+                        if dup_cnt == 0 && blur_cnt > 0 {
+                            self.cleaner_subview = CleanerSubView::Blurry;
+                        } else if dup_cnt > 0 && !self.settings.cleaner_find_blurry {
+                            self.cleaner_subview = CleanerSubView::Duplicates;
+                        }
+                        self.cleaner_status = format!(
+                            "DOKONČENO za {elapsed_secs:.1} s (prohledáno {} souborů) — nalezeno {dup_cnt} duplikátů a {blur_cnt} rozmazaných/vadných fotek ke kontrole.",
+                            self.cleaner_total_scanned
+                        );
+                        self.progress_headline = self.cleaner_status.clone();
+                        self.progress_detail.clear();
+                        self.status_banner = Some((self.cleaner_status.clone(), false));
                     }
-                    self.cleaner_status = format!(
-                        "Prohledáno {} souborů za {elapsed_secs:.2} s — nalezeno {dup_cnt} duplikátů a {blur_cnt} rozmazaných/vadných fotek.",
-                        self.cleaner_total_scanned
-                    );
-                    self.progress_headline = self.cleaner_status.clone();
-                    self.progress_detail.clear();
                 }
             }
         }
@@ -1085,7 +1224,7 @@ impl FotoTridicApp {
                                     .strong(),
                                 )
                                 .on_hover_text(
-                                    "Prohledá tyto zdrojové složky ještě před tříděním a umožní smazat nebo oddělit bokem duplikáty i rozmazané fotky",
+                                    "Přepne do 4. záložky s těmito složkami, kde je můžete prohledat nebo rovnou automaticky oddělit bokem do _Vyřazené",
                                 )
                                 .clicked()
                             {
@@ -1095,7 +1234,6 @@ impl FotoTridicApp {
                                 self.settings.cleaner_find_duplicates = true;
                                 self.settings.cleaner_find_blurry = true;
                                 self.tab = ActiveTab::Cleaner;
-                                self.start_cleaner_scan(ctx);
                             }
                         }
                     });
@@ -2148,11 +2286,11 @@ impl FotoTridicApp {
                         .add(
                             egui::Slider::new(
                                 &mut self.settings.cleaner_blur_threshold,
-                                10.0..=250.0,
+                                10.0..=500.0,
                             )
                             .max_decimals(0),
                         )
-                        .on_hover_text("Vyšší číslo zachytí i mírně neostré fotky. Funguje živě bez nutnosti nového skenování!")
+                        .on_hover_text("Vyšší číslo zachytí i mírně neostré fotky (výchozí 100 pro 12–48 MPx). Funguje živě i po skončení skenu!")
                         .changed()
                     {
                         let cnt = self.active_blurry_count();
@@ -2167,16 +2305,6 @@ impl FotoTridicApp {
                     &mut self.settings.cleaner_use_recycle_bin,
                     "Mazat do Koše Windows",
                 );
-
-                let scan_btn = egui::Button::new(
-                    RichText::new("🔎 Skenovat složky")
-                        .color(Color32::WHITE)
-                        .strong(),
-                )
-                .fill(Color32::from_rgb(29, 78, 216));
-                if ui.add_enabled(!self.is_running, scan_btn).clicked() {
-                    self.start_cleaner_scan(ctx);
-                }
             });
 
             ui.horizontal_wrapped(|ui| {
@@ -2186,7 +2314,7 @@ impl FotoTridicApp {
                         .hint_text(format!(
                             "Prázdné = automaticky podsložka {QUARANTINE_DIRNAME} (při třídění se přeskočí)"
                         ))
-                        .desired_width(340.0),
+                        .desired_width(300.0),
                 );
                 if ui.button("Vybrat jinou…").clicked() {
                     if let Some(d) = rfd::FileDialog::new()
@@ -2202,7 +2330,7 @@ impl FotoTridicApp {
                     self.settings.cleaner_aside_dir_text.clear();
                 }
                 if ui
-                    .button("📁 Otevřít vyřazené")
+                    .button("📁 Otevřít _Vyřazené")
                     .on_hover_text("Otevře složku s oddělenými fotkami v Průzkumníku Windows")
                     .clicked()
                 {
@@ -2220,9 +2348,125 @@ impl FotoTridicApp {
                     }
                 }
             });
+
+            ui.add_space(4.0);
+
+            // Hlavní akční tlačítka předčištění (jasný rozdíl mezi pouhým skenem a okamžitým oddělením bokem!)
+            ui.horizontal_wrapped(|ui| {
+                let scan_btn = egui::Button::new(
+                    RichText::new("🔎 1. Jen prohledat (ukázat ke kontrole)")
+                        .color(Color32::WHITE)
+                        .strong(),
+                )
+                .fill(Color32::from_rgb(29, 78, 216))
+                .min_size(Vec2::new(240.0, 32.0));
+                if ui
+                    .add_enabled(!self.is_running, scan_btn)
+                    .on_hover_text("Najde duplikáty a rozmazané fotky a ukáže je níže, abyste si je prošli nebo hromadně smazali/oddělili")
+                    .clicked()
+                {
+                    self.start_cleaner_scan(false, ctx);
+                }
+
+                let auto_btn = egui::Button::new(
+                    RichText::new("⚡ 2. Prohledat a ROVNOU ODDĚLIT bokem do _Vyřazené")
+                        .color(Color32::WHITE)
+                        .strong(),
+                )
+                .fill(Color32::from_rgb(21, 128, 61))
+                .min_size(Vec2::new(340.0, 32.0));
+                if ui
+                    .add_enabled(!self.is_running, auto_btn)
+                    .on_hover_text("Nic nemaže — najde duplikáty i rozmazané/vadné fotky a po skončení je rovnou přesune bokem do _Vyřazené, aby zdrojová složka zůstala čistá pro třídění!")
+                    .clicked()
+                {
+                    self.start_cleaner_scan(true, ctx);
+                }
+
+                if self.is_running
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("⏹ Zrušit běh")
+                                    .color(Color32::from_rgb(220, 38, 38))
+                                    .strong(),
+                            )
+                            .min_size(Vec2::new(110.0, 32.0)),
+                        )
+                        .clicked()
+                {
+                    self.cancel_flag.store(true, Ordering::Relaxed);
+                }
+            });
         });
 
         ui.add_space(4.0);
+
+        // NEPŘEHLÉDNUTELNÝ PANEL STAVU: BĚŽÍ vs. HOTOVO!
+        if self.is_running {
+            egui::Frame::none()
+                .fill(Color32::from_rgba_unmultiplied(29, 78, 216, 40))
+                .stroke(Stroke::new(2.0_f32, Color32::from_rgb(59, 130, 246)))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(format!(
+                                "⏳ PROBÍHÁ PŘEDČIŠTĚNÍ (ještě nedojelo) — {}",
+                                self.progress_headline
+                            ))
+                            .size(15.0)
+                            .strong(),
+                        );
+                        if !self.progress_eta_speed.is_empty() {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(&self.progress_eta_speed)
+                                        .size(14.5)
+                                        .color(Color32::from_rgb(96, 165, 250))
+                                        .strong(),
+                                );
+                            });
+                        }
+                    });
+                    let pct = (self.progress_fraction * 100.0).floor();
+                    ui.add(
+                        egui::ProgressBar::new(self.progress_fraction)
+                            .text(format!("{pct:.0} %   {}", self.progress_detail))
+                            .animate(true),
+                    );
+                });
+            ui.add_space(4.0);
+        } else if self.cleaner_finished_once {
+            egui::Frame::none()
+                .fill(Color32::from_rgba_unmultiplied(21, 128, 61, 45))
+                .stroke(Stroke::new(2.0_f32, Color32::from_rgb(34, 197, 94)))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("✅ HOTOVO (DOJELO): {}", self.cleaner_status))
+                                .size(15.0)
+                                .color(if self.settings.dark_mode {
+                                    Color32::from_rgb(74, 222, 128)
+                                } else {
+                                    Color32::from_rgb(21, 128, 61)
+                                })
+                                .strong(),
+                        );
+                    });
+                });
+            ui.add_space(4.0);
+        } else if self.cleaner_last_cancelled {
+            ui.colored_label(
+                Color32::from_rgb(220, 38, 38),
+                "⏹ Předčištění bylo zastaveno před dokončením.",
+            );
+            ui.add_space(4.0);
+        }
 
         // 2) Přepínač pod-režimů: Duplikáty vs. Rozmazané a vadné fotky
         let dup_cnt = self.cleaner_pairs.len();
@@ -2242,10 +2486,6 @@ impl FotoTridicApp {
                 ))
                 .strong(),
             );
-            if !self.cleaner_status.is_empty() {
-                ui.separator();
-                ui.label(RichText::new(&self.cleaner_status).italics());
-            }
         });
         ui.separator();
 
@@ -2554,13 +2794,41 @@ impl FotoTridicApp {
     fn show_cleaner_blurry_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let blur_cnt = self.active_blurry_count();
         if blur_cnt == 0 {
-            ui.centered_and_justified(|ui| {
-                let msg = if self.cleaner_scored_photos.is_empty() {
-                    "Žádné ohodnocené fotky. Zaškrtněte nahoře „Rozmazané a vadné“ a klikněte na „Skenovat složky“."
+            ui.vertical_centered(|ui| {
+                ui.add_space(24.0);
+                if self.cleaner_scored_photos.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "Zatím žádné ohodnocené fotky. Klikněte nahoře na „Jen prohledat“ nebo „Prohledat a rovnou oddělit bokem“.",
+                        )
+                        .size(15.0)
+                        .weak(),
+                    );
                 } else {
-                    "Pod aktuálním prahem ostrosti nejsou žádné rozmazané fotky (zkuste posunout „Práh ostrosti“ doprava)."
-                };
-                ui.label(RichText::new(msg).size(15.0).weak());
+                    let worst = self.cleaner_scored_photos[0].sharpness;
+                    ui.label(
+                        RichText::new(format!(
+                            "Pod aktuálním prahem {:.0} nejsou žádné fotky (nejnižší naměřená ostrost ve složce je {worst:.1}).",
+                            self.settings.cleaner_blur_threshold
+                        ))
+                        .size(15.0),
+                    );
+                    ui.add_space(8.0);
+                    let pick_n = self.cleaner_scored_photos.len().min(30);
+                    if ui
+                        .button(
+                            RichText::new(format!(
+                                "🎯 Nastavit práh automaticky na {pick_n} nejvíce rozmazaných fotek ve složce"
+                            ))
+                            .strong(),
+                        )
+                        .clicked()
+                    {
+                        let target_sh = self.cleaner_scored_photos[pick_n - 1].sharpness;
+                        self.settings.cleaner_blur_threshold = (target_sh + 1.0).ceil();
+                        self.cleaner_blur_idx = 0;
+                    }
+                }
             });
             return;
         }
@@ -3018,7 +3286,7 @@ impl eframe::App for FotoTridicApp {
                 self.show_top_bar(ui, ctx);
             });
 
-        if self.tab != ActiveTab::Viewer {
+        if self.tab != ActiveTab::Viewer && self.tab != ActiveTab::Cleaner {
             egui::TopBottomPanel::bottom("bottom_action_panel")
                 .frame(
                     egui::Frame::side_top_panel(&ctx.style())
