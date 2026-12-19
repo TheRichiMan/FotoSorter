@@ -72,6 +72,7 @@ fn generic_names_set() -> &'static HashSet<&'static str> {
             "rozmazane",
             "serie",
             "poskozene",
+            "vyrazene",
             "screenshoty",
             "zpravy a chaty",
             // Anglicky / systémy / mobily / aplikace

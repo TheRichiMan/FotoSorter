@@ -165,6 +165,10 @@ impl DuplicateIndex {
         &self.entries[idx]
     }
 
+    pub fn has_size(&self, size: u64) -> bool {
+        self.by_size.contains_key(&size)
+    }
+
     fn ensure_partial(&mut self, idx: usize) -> Option<String> {
         if self.entries[idx].partial_hash.is_none() {
             let p = &self.entries[idx].source_path;

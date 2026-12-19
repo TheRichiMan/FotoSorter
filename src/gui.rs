@@ -148,18 +148,36 @@ struct AsyncThumbCache {
     pending: HashSet<String>,
     failed: HashSet<String>,
     tx: Sender<(PathBuf, egui::Context)>,
-    rx: Receiver<(PathBuf, Option<(RgbaImage, u32, u32)>)>,
+    rx: Receiver<(PathBuf, Option<(RgbaImage, u32, u32)>, bool)>,
 }
 
 impl AsyncThumbCache {
     fn new() -> Self {
         let (tx, req_rx) = mpsc::channel::<(PathBuf, egui::Context)>();
-        let (res_tx, rx) = mpsc::channel::<(PathBuf, Option<(RgbaImage, u32, u32)>)>();
+        let (res_tx, rx) = mpsc::channel::<(PathBuf, Option<(RgbaImage, u32, u32)>, bool)>();
 
         thread::spawn(move || {
-            while let Ok((path, ctx)) = req_rx.recv() {
+            let mut local_q: VecDeque<(PathBuf, egui::Context)> = VecDeque::with_capacity(16);
+            loop {
+                if local_q.is_empty() {
+                    match req_rx.recv() {
+                        Ok(it) => local_q.push_back(it),
+                        Err(_) => break,
+                    }
+                }
+                while let Ok(newer) = req_rx.try_recv() {
+                    local_q.push_back(newer);
+                }
+                while local_q.len() > 8 {
+                    if let Some((stale_p, _)) = local_q.pop_front() {
+                        let _ = res_tx.send((stale_p, None, true));
+                    }
+                }
+                let Some((path, ctx)) = local_q.pop_back() else {
+                    continue;
+                };
                 let decoded = decode_rgba_for_viewer(&path, Some(720));
-                let _ = res_tx.send((path, decoded));
+                let _ = res_tx.send((path, decoded, false));
                 ctx.request_repaint();
             }
         });
@@ -174,9 +192,12 @@ impl AsyncThumbCache {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        while let Ok((path, res)) = self.rx.try_recv() {
+        while let Ok((path, res, skipped)) = self.rx.try_recv() {
             let key = norm_path_key(&path);
             self.pending.remove(&key);
+            if skipped {
+                continue;
+            }
             if let Some((rgba, ow, oh)) = res {
                 let cimg = ColorImage::from_rgba_unmultiplied(
                     [rgba.width() as usize, rgba.height() as usize],
@@ -265,6 +286,7 @@ pub struct FotoTridicApp {
     cleaner_finished_once: bool,
     cleaner_last_cancelled: bool,
     cleaner_status: String,
+    confirm_perm_delete_action: Option<&'static str>,
 
     // GPU Prohlížeč fotek (záložka 5)
     viewer: PhotoViewerState,
@@ -319,6 +341,7 @@ impl FotoTridicApp {
             cleaner_finished_once: false,
             cleaner_last_cancelled: false,
             cleaner_status: String::new(),
+            confirm_perm_delete_action: None,
             viewer: PhotoViewerState::new(),
             subfolder_modal: None,
             thumbs: AsyncThumbCache::new(),
@@ -588,6 +611,7 @@ impl FotoTridicApp {
         self.running_job = Some(RunningJob::PreClean);
         self.cleaner_finished_once = false;
         self.cleaner_last_cancelled = false;
+        self.confirm_perm_delete_action = None;
         self.cleaner_pairs.clear();
         self.cleaner_idx = 0;
         self.cleaner_scored_photos.clear();
@@ -2316,10 +2340,15 @@ impl FotoTridicApp {
                 }
 
                 ui.separator();
-                ui.checkbox(
-                    &mut self.settings.cleaner_use_recycle_bin,
-                    "Mazat do Koše Windows",
-                );
+                if ui
+                    .checkbox(
+                        &mut self.settings.cleaner_use_recycle_bin,
+                        "Mazat do Koše Windows",
+                    )
+                    .changed()
+                {
+                    self.confirm_perm_delete_action = None;
+                }
             });
 
             ui.horizontal_wrapped(|ui| {
@@ -2493,20 +2522,30 @@ impl FotoTridicApp {
         let dup_cnt = self.cleaner_pairs.len();
         let blur_cnt = self.active_blurry_count();
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(
-                &mut self.cleaner_subview,
-                CleanerSubView::Duplicates,
-                RichText::new(format!("🧬 Duplikáty ({dup_cnt} párů)")).strong(),
-            );
-            ui.selectable_value(
-                &mut self.cleaner_subview,
-                CleanerSubView::Blurry,
-                RichText::new(format!(
-                    "🔍 Rozmazané a vadné ({blur_cnt} pod prahem {:.0})",
-                    self.settings.cleaner_blur_threshold
-                ))
-                .strong(),
-            );
+            if ui
+                .selectable_value(
+                    &mut self.cleaner_subview,
+                    CleanerSubView::Duplicates,
+                    RichText::new(format!("🧬 Duplikáty ({dup_cnt} párů)")).strong(),
+                )
+                .changed()
+            {
+                self.confirm_perm_delete_action = None;
+            }
+            if ui
+                .selectable_value(
+                    &mut self.cleaner_subview,
+                    CleanerSubView::Blurry,
+                    RichText::new(format!(
+                        "🔍 Rozmazané a vadné ({blur_cnt} pod prahem {:.0})",
+                        self.settings.cleaner_blur_threshold
+                    ))
+                    .strong(),
+                )
+                .changed()
+            {
+                self.confirm_perm_delete_action = None;
+            }
         });
         ui.separator();
 
@@ -2600,6 +2639,7 @@ impl FotoTridicApp {
                     multi_roots,
                 );
                 self.cleaner_pairs = remaining;
+                self.cleaner_scored_photos.retain(|it| it.path.exists());
                 self.cleaner_idx = self.cleaner_idx.min(self.cleaner_pairs.len().saturating_sub(1));
                 self.cleaner_status =
                     format!("Odděleno bokem {moved} přesných duplikátů (chyby: {errs}).");
@@ -2622,6 +2662,7 @@ impl FotoTridicApp {
                     "Duplikáty",
                     multi_roots,
                 );
+                self.cleaner_scored_photos.retain(|it| it.path.exists());
                 self.cleaner_idx = 0;
                 self.cleaner_status =
                     format!("Odděleno bokem {moved} duplikátů (chyby: {errs}).");
@@ -2630,49 +2671,80 @@ impl FotoTridicApp {
 
             ui.separator();
 
-            if exact_cnt > 0
-                && ui
-                    .button(
-                        RichText::new(format!("🗑 Smazat všechny přesné ({exact_cnt})"))
-                            .color(Color32::from_rgb(185, 28, 28)),
-                    )
+            if exact_cnt > 0 {
+                let awaiting_confirm = !recycle && self.confirm_perm_delete_action == Some("exact_dups");
+                let btn_lbl = if recycle {
+                    format!("🗑 Do Koše: všechny přesné ({exact_cnt})")
+                } else if awaiting_confirm {
+                    format!("⚠ POTVRDIT trvalé smazání přesných ({exact_cnt})!")
+                } else {
+                    format!("⚠ Trvale smazat přesné ({exact_cnt})")
+                };
+                if ui
+                    .button(RichText::new(btn_lbl).color(Color32::from_rgb(185, 28, 28)).strong())
                     .clicked()
-            {
-                let mut to_del = Vec::with_capacity(exact_cnt);
-                let mut remaining = Vec::new();
-                for p in self.cleaner_pairs.drain(..) {
-                    if p.is_exact() {
-                        to_del.push(p.duplicate_path);
+                {
+                    if !recycle && !awaiting_confirm {
+                        self.confirm_perm_delete_action = Some("exact_dups");
                     } else {
-                        remaining.push(p);
+                        self.confirm_perm_delete_action = None;
+                        let mut to_del = Vec::with_capacity(exact_cnt);
+                        let mut remaining = Vec::new();
+                        for p in self.cleaner_pairs.drain(..) {
+                            if p.is_exact() {
+                                to_del.push(p.duplicate_path);
+                            } else {
+                                remaining.push(p);
+                            }
+                        }
+                        let (del_cnt, errs) = action_delete_files_bulk(&to_del, recycle);
+                        self.cleaner_pairs = remaining;
+                        self.cleaner_scored_photos.retain(|it| it.path.exists());
+                        self.cleaner_idx =
+                            self.cleaner_idx.min(self.cleaner_pairs.len().saturating_sub(1));
+                        self.cleaner_status =
+                            format!("Odstraněno {del_cnt} přesných duplikátů (chyby: {errs}).");
+                        return;
                     }
                 }
-                let (del_cnt, errs) = action_delete_files_bulk(&to_del, recycle);
-                self.cleaner_pairs = remaining;
-                self.cleaner_idx = self.cleaner_idx.min(self.cleaner_pairs.len().saturating_sub(1));
-                self.cleaner_status =
-                    format!("Odstraněno {del_cnt} přesných duplikátů (chyby: {errs}).");
-                return;
+                if awaiting_confirm && ui.small_button("Zrušit").clicked() {
+                    self.confirm_perm_delete_action = None;
+                }
             }
 
-            if all_cnt > exact_cnt
-                && ui
-                    .button(
-                        RichText::new(format!("🗑 Smazat VŠECHNY vč. podobných ({all_cnt})"))
-                            .color(Color32::from_rgb(185, 28, 28)),
-                    )
+            if all_cnt > exact_cnt {
+                let awaiting_confirm = !recycle && self.confirm_perm_delete_action == Some("all_dups");
+                let btn_lbl = if recycle {
+                    format!("🗑 Do Koše: VŠECHNY vč. podobných ({all_cnt})")
+                } else if awaiting_confirm {
+                    format!("⚠ POTVRDIT trvalé smazání VŠECH ({all_cnt})!")
+                } else {
+                    format!("⚠ Trvale smazat VŠECHNY vč. podobných ({all_cnt})")
+                };
+                if ui
+                    .button(RichText::new(btn_lbl).color(Color32::from_rgb(185, 28, 28)).strong())
                     .clicked()
-            {
-                let to_del: Vec<PathBuf> = self
-                    .cleaner_pairs
-                    .drain(..)
-                    .map(|p| p.duplicate_path)
-                    .collect();
-                let (del_cnt, errs) = action_delete_files_bulk(&to_del, recycle);
-                self.cleaner_idx = 0;
-                self.cleaner_status =
-                    format!("Odstraněno všech {del_cnt} duplikátů (chyby: {errs}).");
-                return;
+                {
+                    if !recycle && !awaiting_confirm {
+                        self.confirm_perm_delete_action = Some("all_dups");
+                    } else {
+                        self.confirm_perm_delete_action = None;
+                        let to_del: Vec<PathBuf> = self
+                            .cleaner_pairs
+                            .drain(..)
+                            .map(|p| p.duplicate_path)
+                            .collect();
+                        let (del_cnt, errs) = action_delete_files_bulk(&to_del, recycle);
+                        self.cleaner_scored_photos.retain(|it| it.path.exists());
+                        self.cleaner_idx = 0;
+                        self.cleaner_status =
+                            format!("Odstraněno všech {del_cnt} duplikátů (chyby: {errs}).");
+                        return;
+                    }
+                }
+                if awaiting_confirm && ui.small_button("Zrušit").clicked() {
+                    self.confirm_perm_delete_action = None;
+                }
             }
         });
 
@@ -2712,8 +2784,13 @@ impl FotoTridicApp {
             }
 
             ui.separator();
+            let single_del_lbl = if recycle {
+                "🗑 Do Koše duplikát [D]"
+            } else {
+                "🗑 Trvale smazat duplikát [D]"
+            };
             let del_btn = egui::Button::new(
-                RichText::new("🗑 Smazat duplikát [D]")
+                RichText::new(single_del_lbl)
                     .color(Color32::WHITE)
                     .strong(),
             )
@@ -2738,6 +2815,7 @@ impl FotoTridicApp {
             match action_delete_duplicate(&pair, recycle) {
                 Ok(()) => {
                     self.cleaner_pairs.remove(self.cleaner_idx);
+                    self.cleaner_scored_photos.retain(|it| it.path.exists());
                     self.cleaner_status = "Duplikát odstraněn.".to_string();
                     return;
                 }
@@ -2753,15 +2831,34 @@ impl FotoTridicApp {
             ) {
                 Ok(dst) => {
                     self.cleaner_pairs.remove(self.cleaner_idx);
+                    self.cleaner_scored_photos.retain(|it| it.path.exists());
                     self.cleaner_status = format!("Duplikát oddělen do {}", dst.display());
                     return;
                 }
                 Err(e) => self.cleaner_status = format!("Chyba: {e}"),
             }
         } else if act_orig {
+            let old_orig_key = norm_path_key(&pair.original_path);
+            let old_dup_key = norm_path_key(&pair.duplicate_path);
             match action_delete_original(&pair, recycle) {
-                Ok(()) => {
+                Ok(surviving_orig) => {
                     self.cleaner_pairs.remove(self.cleaner_idx);
+                    // Pokud byl smazaný originál sdílený ještě s dalšími kopiemi (3+ duplikáty), přesměrovat je na nový přeživší originál!
+                    for rem in &mut self.cleaner_pairs {
+                        if norm_path_key(&rem.original_path) == old_orig_key {
+                            rem.original_path = surviving_orig.clone();
+                            rem.orig_size = pair.dup_size;
+                            rem.orig_res = pair.dup_res;
+                            rem.orig_dt = pair.dup_dt;
+                            rem.orig_camera = pair.dup_camera.clone();
+                        }
+                    }
+                    for sc in &mut self.cleaner_scored_photos {
+                        if norm_path_key(&sc.path) == old_dup_key {
+                            sc.path = surviving_orig.clone();
+                        }
+                    }
+                    self.cleaner_scored_photos.retain(|it| it.path.exists());
                     self.cleaner_status =
                         "Originál odstraněn, duplikát ponechán.".to_string();
                     return;
@@ -2968,26 +3065,39 @@ impl FotoTridicApp {
 
             ui.separator();
 
+            let awaiting_confirm = !recycle && self.confirm_perm_delete_action == Some("all_blurry");
+            let bulk_blur_lbl = if recycle {
+                format!("🗑 Do Koše: všechny rozmazané/vadné ({blur_cnt})")
+            } else if awaiting_confirm {
+                format!("⚠ POTVRDIT trvalé smazání rozmazaných/vadných ({blur_cnt})!")
+            } else {
+                format!("⚠ Trvale smazat všechny rozmazané/vadné ({blur_cnt})")
+            };
             if ui
-                .button(
-                    RichText::new(format!("🗑 Smazat všechny rozmazané/vadné ({blur_cnt})"))
-                        .color(Color32::from_rgb(185, 28, 28)),
-                )
+                .button(RichText::new(bulk_blur_lbl).color(Color32::from_rgb(185, 28, 28)).strong())
                 .clicked()
             {
-                let active: Vec<PathBuf> = self
-                    .cleaner_scored_photos
-                    .drain(..blur_cnt)
-                    .map(|it| it.path)
-                    .collect();
-                let (del_cnt, errs) = action_delete_files_bulk(&active, recycle);
-                self.cleaner_pairs
-                    .retain(|p| p.duplicate_path.exists() && p.original_path.exists());
-                self.cleaner_blur_idx = 0;
-                self.cleaner_status = format!(
-                    "Odstraněno {del_cnt} rozmazaných/vadných fotek (chyby: {errs})."
-                );
-                return;
+                if !recycle && !awaiting_confirm {
+                    self.confirm_perm_delete_action = Some("all_blurry");
+                } else {
+                    self.confirm_perm_delete_action = None;
+                    let active: Vec<PathBuf> = self
+                        .cleaner_scored_photos
+                        .drain(..blur_cnt)
+                        .map(|it| it.path)
+                        .collect();
+                    let (del_cnt, errs) = action_delete_files_bulk(&active, recycle);
+                    self.cleaner_pairs
+                        .retain(|p| p.duplicate_path.exists() && p.original_path.exists());
+                    self.cleaner_blur_idx = 0;
+                    self.cleaner_status = format!(
+                        "Odstraněno {del_cnt} rozmazaných/vadných fotek (chyby: {errs})."
+                    );
+                    return;
+                }
+            }
+            if awaiting_confirm && ui.small_button("Zrušit").clicked() {
+                self.confirm_perm_delete_action = None;
             }
         });
 
@@ -3136,8 +3246,13 @@ impl FotoTridicApp {
                 }
 
                 ui.separator();
+                let blur_del_lbl = if recycle {
+                    "🗑 Do Koše [D / Del]"
+                } else {
+                    "🗑 Trvale smazat [D / Del]"
+                };
                 let del_btn = egui::Button::new(
-                    RichText::new("🗑 Smazat [D / Del]")
+                    RichText::new(blur_del_lbl)
                         .color(Color32::WHITE)
                         .strong(),
                 )

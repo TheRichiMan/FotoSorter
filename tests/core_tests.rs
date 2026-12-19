@@ -9,6 +9,7 @@ use fototridic::cleaner::{
     QUARANTINE_DIRNAME,
 };
 use fototridic::geocoder::{OfflineGeocoder, OfflineLocation};
+use fototridic::metadata::extract_metadata;
 use fototridic::sorter::{
     build_relative_folder, export_plan_to_csv, undo_last_run, PhotoSorter, SortConfig,
 };
@@ -709,4 +710,127 @@ fn test_high_res_motion_blur_detection_and_copy_overwrite_protection() {
     fs::write(&existing_dst, b"ORIGINAL_PROTECTED_BYTES").unwrap();
     assert!(fast_copy_file(&sharp_p, &existing_dst).is_err());
     assert_eq!(fs::read(&existing_dst).unwrap(), b"ORIGINAL_PROTECTED_BYTES");
+}
+
+/// Vloží do JPEGu APP1 EXIF blok s malým IFD0 ImageWidth/ImageLength (160×120 miniatura),
+/// EXIF Orientation = 6 (otočeno o 90° na výšku), Model = `model` a DateTimeOriginal.
+fn inject_test_exif_app1(jpeg_path: &Path, orientation: u16, ifd0_w: u32, ifd0_h: u32, model: &str) {
+    let orig = fs::read(jpeg_path).unwrap();
+    assert_eq!(&orig[0..2], &[0xFF, 0xD8]);
+
+    let dt_bytes = b"2024:05:20 14:00:00\0"; // 20 B
+    let mut model_bytes = model.as_bytes().to_vec();
+    model_bytes.push(0);
+    while model_bytes.len() < 4 {
+        model_bytes.push(0);
+    }
+
+    // Little-endian TIFF v APP1: Exif\0\0 + II + 0x002A + offset IFD0 (8)
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+
+    // IFD0: 5 položek (0x0100 ImageWidth, 0x0101 ImageLength, 0x0110 Model, 0x0112 Orientation, 0x9003 DateTimeOriginal)
+    let entry_count = 5u16;
+    tiff.extend_from_slice(&entry_count.to_le_bytes());
+    let data_start = 8u32 + 2 + (entry_count as u32) * 12 + 4;
+
+    // 1) ImageWidth (0x0100, LONG=4, count=1)
+    tiff.extend_from_slice(&0x0100u16.to_le_bytes());
+    tiff.extend_from_slice(&4u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&ifd0_w.to_le_bytes());
+
+    // 2) ImageLength (0x0101, LONG=4, count=1)
+    tiff.extend_from_slice(&0x0101u16.to_le_bytes());
+    tiff.extend_from_slice(&4u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&ifd0_h.to_le_bytes());
+
+    // 3) Model (0x0110, ASCII=2)
+    let model_off = data_start;
+    tiff.extend_from_slice(&0x0110u16.to_le_bytes());
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&(model_bytes.len() as u32).to_le_bytes());
+    tiff.extend_from_slice(&model_off.to_le_bytes());
+
+    // 4) Orientation (0x0112, SHORT=3, count=1)
+    tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+    tiff.extend_from_slice(&3u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&orientation.to_le_bytes());
+    tiff.extend_from_slice(&0u16.to_le_bytes());
+
+    // 5) DateTimeOriginal (0x9003, ASCII=2, count=20)
+    let dt_off = model_off + (model_bytes.len() as u32);
+    tiff.extend_from_slice(&0x9003u16.to_le_bytes());
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&(dt_bytes.len() as u32).to_le_bytes());
+    tiff.extend_from_slice(&dt_off.to_le_bytes());
+
+    // Next IFD offset = 0
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    tiff.extend_from_slice(&model_bytes);
+    tiff.extend_from_slice(dt_bytes);
+
+    let mut payload = Vec::with_capacity(6 + tiff.len());
+    payload.extend_from_slice(b"Exif\0\0");
+    payload.extend_from_slice(&tiff);
+    let seg_len = (payload.len() + 2) as u16;
+
+    let mut out = Vec::with_capacity(orig.len() + payload.len() + 4);
+    out.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
+    out.extend_from_slice(&seg_len.to_be_bytes());
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&orig[2..]);
+    fs::write(jpeg_path, out).unwrap();
+}
+
+#[test]
+fn test_exif_portrait_dimensions_thumbnail_override_and_device_timeshift() {
+    let tmp = TempTestDir::new("exif_portrait_timeshift");
+    let src = tmp.path.join("src");
+    let dst = tmp.path.join("dst");
+
+    // 1200×800 JPEG s klamným IFD0 160×120 (EXIF miniatura) a Orientation = 6 (90° CW -> výsledně 800×1200!)
+    let canon_p = src.join("canon_portrait.jpg");
+    write_sharp_jpeg(&canon_p, 1200, 800, 61);
+    inject_test_exif_app1(&canon_p, 6, 160, 120, "Canon EOS R6");
+
+    let iphone_p = src.join("iphone_landscape.jpg");
+    write_sharp_jpeg(&iphone_p, 1000, 750, 62);
+    inject_test_exif_app1(&iphone_p, 1, 160, 120, "iPhone 15 Pro");
+
+    let meta_canon = extract_metadata(&canon_p, true);
+    assert_eq!(
+        (meta_canon.width, meta_canon.height),
+        (800, 1200),
+        "Musí vzít skutečný SOF0 rámec 1200×800 místo 160×120 EXIF miniatury a prohodit strany pro Orientation=6!"
+    );
+
+    let (viewer_rgba, vw, vh) = decode_rgba_for_viewer(&canon_p, Some(600)).unwrap();
+    assert_eq!((vw, vh), (800, 1200));
+    assert_eq!(viewer_rgba.dimensions(), (400, 600));
+
+    // Třídění s posunem času +2 h POUZE pro zařízení "Canon": iPhone nesmí dostat štítek "(posun)"!
+    let sorter = PhotoSorter::new(SortConfig {
+        source_dirs: vec![src],
+        dest_dir: dst,
+        primary_mode: "time_only".to_string(),
+        time_format: "Y/M".to_string(),
+        time_shift_enabled: true,
+        time_shift_hours: 2,
+        time_shift_device_filter: "Canon".to_string(),
+        dry_run: true,
+        ..SortConfig::default()
+    });
+    let (plan, _) = sorter.build_plan(None, None);
+    let canon_item = plan.iter().find(|i| i.source_path == canon_p).unwrap();
+    let iphone_item = plan.iter().find(|i| i.source_path == iphone_p).unwrap();
+
+    assert_eq!(canon_item.date_label, "2024-05-20 16:00:00");
+    assert_eq!(canon_item.date_source, "EXIF (posun)");
+    assert_eq!(iphone_item.date_label, "2024-05-20 14:00:00");
+    assert_eq!(iphone_item.date_source, "EXIF");
 }

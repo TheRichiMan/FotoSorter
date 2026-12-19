@@ -342,7 +342,8 @@ pub fn decode_gray_from_bytes_or_path(
                         if orientation > 1 {
                             gray = apply_exif_orientation_gray(gray, orientation);
                         }
-                        return Some((gray, w as u32, h as u32));
+                        let (ow, oh) = oriented_dims(w as u32, h as u32, orientation);
+                        return Some((gray, ow, oh));
                     }
                 }
             }
@@ -367,16 +368,23 @@ pub fn decode_gray_from_bytes_or_path(
             if orientation > 1 {
                 gray = apply_exif_orientation_gray(gray, orientation);
             }
-            return Some((gray, orig_w, orig_h));
+            let (ow, oh) = oriented_dims(orig_w, orig_h, orientation);
+            return Some((gray, ow, oh));
         }
     }
 
     // 3) Záložní cesta přes Windows Imaging Component (Apple HEIC/HEIF a RAW formáty)
-    if let Some((rgba, ow, oh)) = wic_decode_rgba(path, Some(max_side.max(64))) {
+    let wic_limit = if max_side > 0 {
+        Some(max_side.max(64))
+    } else {
+        None
+    };
+    if let Some((rgba, raw_w, raw_h)) = wic_decode_rgba(path, wic_limit) {
         let mut gray = DynamicImage::ImageRgba8(rgba).into_luma8();
         if orientation > 1 {
             gray = apply_exif_orientation_gray(gray, orientation);
         }
+        let (ow, oh) = oriented_dims(raw_w, raw_h, orientation);
         return Some((gray, ow, oh));
     }
 

@@ -52,6 +52,7 @@ struct DecodedPayload {
     orig_dims: (u32, u32),
     meta: MediaMetadata,
     location_text: Option<String>,
+    skipped: bool,
 }
 
 struct CachedPhoto {
@@ -114,7 +115,7 @@ pub struct PhotoViewerState {
     thumb_pending: HashSet<String>,
     thumb_failed: HashSet<String>,
     thumb_req_tx: Sender<(PathBuf, egui::Context)>,
-    thumb_res_rx: Receiver<(PathBuf, Option<RgbaImage>)>,
+    thumb_res_rx: Receiver<(PathBuf, Option<RgbaImage>, bool)>,
 
     // Asynchronní skener stromu složek pod kořenem
     scan_gen: u64,
@@ -130,12 +131,53 @@ impl Default for PhotoViewerState {
 
 impl PhotoViewerState {
     pub fn new() -> Self {
-        // 1) Vlákno pro plné rozlišení + EXIF + offline GPS město
+        // 1) Vlákno pro plné rozlišení + EXIF + offline GPS město (LIFO fronta s ořezáním zastaralých požadavků při rychlém posouvání!)
         let (req_tx, req_rx) = mpsc::channel::<(PathBuf, egui::Context)>();
         let (res_tx, res_rx) = mpsc::channel::<DecodedPayload>();
         thread::spawn(move || {
             let geocoder = OfflineGeocoder::new();
-            while let Ok((path, ctx)) = req_rx.recv() {
+            let mut local_q: VecDeque<(PathBuf, egui::Context)> = VecDeque::with_capacity(16);
+            loop {
+                if local_q.is_empty() {
+                    match req_rx.recv() {
+                        Ok(item) => local_q.push_back(item),
+                        Err(_) => break,
+                    }
+                }
+                while let Ok(newer) = req_rx.try_recv() {
+                    local_q.push_back(newer);
+                }
+                // Při rychlém tažení posuvníkem přes stovky fotek zahodíme staré mezikroky a dekódujeme ihned nejnovější fotku!
+                while local_q.len() > 4 {
+                    if let Some((stale_path, _)) = local_q.pop_front() {
+                        let _ = res_tx.send(DecodedPayload {
+                            path: stale_path.clone(),
+                            rgba: None,
+                            orig_dims: (0, 0),
+                            meta: MediaMetadata {
+                                path: stale_path,
+                                is_video: false,
+                                is_raw: false,
+                                file_size: 0,
+                                capture_dt: None,
+                                date_source: String::new(),
+                                gps: None,
+                                width: 0,
+                                height: 0,
+                                camera_make: String::new(),
+                                camera_model: String::new(),
+                                software: String::new(),
+                                user_comment: String::new(),
+                                takeout_json: None,
+                            },
+                            location_text: None,
+                            skipped: true,
+                        });
+                    }
+                }
+                let Some((path, ctx)) = local_q.pop_back() else {
+                    continue;
+                };
                 let meta = extract_metadata(&path, true);
                 let loc_txt = geocoder.lookup(meta.gps).map(|l| l.label());
                 let decoded = decode_rgba_for_viewer(&path, Some(VIEWER_DECODE_MAX_SIDE));
@@ -149,18 +191,37 @@ impl PhotoViewerState {
                     orig_dims,
                     meta,
                     location_text: loc_txt,
+                    skipped: false,
                 });
                 ctx.request_repaint();
             }
         });
 
-        // 2) Vlákno pro bleskové miniatury filmového pásu (160 px)
+        // 2) Vlákno pro bleskové miniatury filmového pásu (160 px, LIFO ořezání na max 24 aktuálně viditelných miniatur)
         let (thumb_req_tx, thumb_req_rx) = mpsc::channel::<(PathBuf, egui::Context)>();
-        let (thumb_res_tx, thumb_res_rx) = mpsc::channel::<(PathBuf, Option<RgbaImage>)>();
+        let (thumb_res_tx, thumb_res_rx) = mpsc::channel::<(PathBuf, Option<RgbaImage>, bool)>();
         thread::spawn(move || {
-            while let Ok((path, ctx)) = thumb_req_rx.recv() {
+            let mut local_q: VecDeque<(PathBuf, egui::Context)> = VecDeque::with_capacity(32);
+            loop {
+                if local_q.is_empty() {
+                    match thumb_req_rx.recv() {
+                        Ok(item) => local_q.push_back(item),
+                        Err(_) => break,
+                    }
+                }
+                while let Ok(newer) = thumb_req_rx.try_recv() {
+                    local_q.push_back(newer);
+                }
+                while local_q.len() > 24 {
+                    if let Some((stale_path, _)) = local_q.pop_front() {
+                        let _ = thumb_res_tx.send((stale_path, None, true));
+                    }
+                }
+                let Some((path, ctx)) = local_q.pop_back() else {
+                    continue;
+                };
                 let rgba = decode_rgba_for_viewer(&path, Some(FILMSTRIP_THUMB_SIDE)).map(|t| t.0);
-                let _ = thumb_res_tx.send((path, rgba));
+                let _ = thumb_res_tx.send((path, rgba, false));
                 ctx.request_repaint();
             }
         });
@@ -515,6 +576,9 @@ impl PhotoViewerState {
         while let Ok(payload) = self.res_rx.try_recv() {
             let key = norm_path_key(&payload.path);
             self.pending_keys.remove(&key);
+            if payload.skipped {
+                continue;
+            }
 
             if let Some(rgba) = payload.rgba {
                 let cimg = rgba_to_color_image(&rgba, 0);
@@ -540,9 +604,12 @@ impl PhotoViewerState {
         }
 
         // 2) Miniatury filmového pásu
-        while let Ok((path, rgba_opt)) = self.thumb_res_rx.try_recv() {
+        while let Ok((path, rgba_opt, skipped)) = self.thumb_res_rx.try_recv() {
             let key = norm_path_key(&path);
             self.thumb_pending.remove(&key);
+            if skipped {
+                continue;
+            }
             if let Some(rgba) = rgba_opt {
                 let cimg = ColorImage::from_rgba_unmultiplied(
                     [rgba.width() as usize, rgba.height() as usize],
@@ -1006,29 +1073,44 @@ impl PhotoViewerState {
             ui.separator();
         }
 
-        // 2) Klikací drobečková cesta (Breadcrumbs) aktuální složky
+        // 2) Klikací drobečková cesta (Breadcrumbs) aktuální složky (vč. korektního kořene disku E:\ na Windows!)
         if let Some(cur_dir) = self.folder.clone() {
             ui.horizontal_wrapped(|ui| {
                 let mut acc = PathBuf::new();
-                let mut jump_dir: Option<PathBuf> = None;
-                let comps: Vec<_> = cur_dir.components().collect();
-                for (i, comp) in comps.iter().enumerate() {
-                    acc.push(comp.as_os_str());
-                    let seg_txt = comp.as_os_str().to_string_lossy();
-                    if seg_txt == "\\" || seg_txt == "/" {
-                        continue;
+                let mut crumbs: Vec<(String, PathBuf)> = Vec::new();
+                for comp in cur_dir.components() {
+                    match comp {
+                        std::path::Component::Prefix(pref) => {
+                            let label = pref.as_os_str().to_string_lossy().to_string();
+                            acc.push(pref.as_os_str());
+                            acc.push(std::path::MAIN_SEPARATOR_STR);
+                            crumbs.push((label, acc.clone()));
+                        }
+                        std::path::Component::RootDir => {
+                            if acc.as_os_str().is_empty() {
+                                acc.push(std::path::MAIN_SEPARATOR_STR);
+                                crumbs.push((std::path::MAIN_SEPARATOR_STR.to_string(), acc.clone()));
+                            }
+                        }
+                        std::path::Component::Normal(seg) => {
+                            acc.push(seg);
+                            crumbs.push((seg.to_string_lossy().to_string(), acc.clone()));
+                        }
+                        _ => {}
                     }
-                    let target_p = acc.clone();
-                    let is_last = i + 1 == comps.len();
+                }
+                let mut jump_dir: Option<PathBuf> = None;
+                for (i, (seg_txt, target_p)) in crumbs.iter().enumerate() {
+                    let is_last = i + 1 == crumbs.len();
                     if ui
                         .small_button(if is_last {
-                            RichText::new(seg_txt.as_ref()).strong()
+                            RichText::new(seg_txt.as_str()).strong()
                         } else {
-                            RichText::new(seg_txt.as_ref())
+                            RichText::new(seg_txt.as_str())
                         })
                         .clicked()
                     {
-                        jump_dir = Some(target_p);
+                        jump_dir = Some(target_p.clone());
                     }
                     if !is_last {
                         ui.weak("›");

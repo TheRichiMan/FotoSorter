@@ -323,6 +323,19 @@ fn parse_exif_from_bytes(bytes: &[u8]) -> ParsedHeaderExif {
                 }
             }
         }
+        // Fallback pro nestandardní EXIF programy, které zapíší tag 0x9003/0x9004/0x0132 přímo do IFD0 místo ExifIFD
+        if out.dt.is_none() {
+            for target_num in [0x9003u16, 0x9004u16, 0x0132u16] {
+                if let Some(dt) = exif
+                    .fields()
+                    .filter(|f| f.tag.number() == target_num)
+                    .find_map(|f| parse_exif_datetime_str(&clean_exif_field_str(&f.value)))
+                {
+                    out.dt = Some(dt);
+                    break;
+                }
+            }
+        }
 
         for (w_tag, h_tag) in [
             (Tag::PixelXDimension, Tag::PixelYDimension),
@@ -371,14 +384,19 @@ fn parse_exif_from_bytes(bytes: &[u8]) -> ParsedHeaderExif {
         }
     }
 
-    // Rychlé zjištění rozměrů z hlavičky obrázku bez dekódování pixelů (PNG / JPEG / WebP / BMP / GIF)
-    if out.width == 0 || out.height == 0 {
-        if let Ok(reader) = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format() {
-            if let Ok((w, h)) = reader.into_dimensions() {
+    // Skutečné rozměry z hlavičky obrazového kontejneru bez dekódování pixelů (SOF0 u JPEG, IHDR u PNG, VP8 u WebP…).
+    // Chrání před případy, kdy IFD0 ImageWidth/ImageLength v EXIFu obsahuje jen rozměr 160×120 miniatury!
+    if let Ok(reader) = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format() {
+        if let Ok((w, h)) = reader.into_dimensions() {
+            if (w as u64) * (h as u64) > (out.width as u64) * (out.height as u64) {
                 out.width = w;
                 out.height = h;
             }
         }
+    }
+
+    if matches!(out.orientation, 5..=8) && out.width > 0 && out.height > 0 {
+        std::mem::swap(&mut out.width, &mut out.height);
     }
 
     out
@@ -909,7 +927,7 @@ pub fn extract_and_analyze_single_pass(
 
     match decode_gray_from_bytes_or_path(&bytes, path, parsed.orientation, max_decode_side) {
         Some((gray, ow, oh)) => {
-            if parsed.width == 0 || parsed.height == 0 {
+            if (ow as u64) * (oh as u64) > (parsed.width as u64) * (parsed.height as u64) {
                 parsed.width = ow;
                 parsed.height = oh;
             }
@@ -1071,7 +1089,7 @@ pub fn extract_and_analyze_for_preclean(
 
     match decode_gray_from_bytes_or_path(&bytes, path, parsed.orientation, max_decode_side) {
         Some((gray, ow, oh)) => {
-            if parsed.width == 0 || parsed.height == 0 {
+            if (ow as u64) * (oh as u64) > (parsed.width as u64) * (parsed.height as u64) {
                 parsed.width = ow;
                 parsed.height = oh;
             }

@@ -764,6 +764,8 @@ struct AnalyzedMedia {
     is_corrupt: bool,
     sharpness: Option<f64>,
     dhash: Option<u64>,
+    partial_h: Option<String>,
+    full_h: Option<String>,
 }
 
 fn is_path_inside(child: &Path, parent: &Path) -> bool {
@@ -1301,6 +1303,23 @@ impl PhotoSorter {
         let done_counter = AtomicUsize::new(0);
         let eta_mutex = Mutex::new(EtaEstimator::new(total_to_analyze));
 
+        // Zjistit kolize velikostí dopředu (mezi zdroji i vůči existujícímu cíli), aby se 128KB partial hash
+        // spočítal plně paralelně ve Fázi 1 a nemusel čekat jednovláknově ve Fázi 2!
+        let mut collision_sizes: HashSet<u64> = HashSet::new();
+        if check_dups {
+            let mut size_counts: HashMap<u64, usize> =
+                HashMap::with_capacity(entries_to_extract.len());
+            for e in &entries_to_extract {
+                if e.size > 0 {
+                    let cnt = size_counts.entry(e.size).or_insert(0);
+                    *cnt += 1;
+                    if *cnt >= 2 || dup_index.has_size(e.size) {
+                        collision_sizes.insert(e.size);
+                    }
+                }
+            }
+        }
+
         let analyzed: Vec<AnalyzedMedia> = entries_to_extract
             .into_par_iter()
             .map(|entry| {
@@ -1327,6 +1346,8 @@ impl PhotoSorter {
                         is_corrupt: false,
                         sharpness: None,
                         dhash: None,
+                        partial_h: None,
+                        full_h: None,
                     };
                 }
 
@@ -1343,14 +1364,23 @@ impl PhotoSorter {
                     false,
                 );
 
+                let partial_h = if !is_corrupt && collision_sizes.contains(&meta.file_size) {
+                    compute_partial_hash(&entry.path, meta.file_size).ok()
+                } else {
+                    None
+                };
+
                 // Předehřátí offline GPS cache paralelně ve vláknech!
                 if meta.gps.is_some() {
                     let _ = self.geocoder.lookup(meta.gps);
                 }
 
                 if ts_enabled && meta.capture_dt.is_some() {
-                    meta.capture_dt = apply_time_shift(meta.capture_dt, ts_h, ts_m, &ts_flt, &meta);
-                    meta.date_source = format!("{} (posun)", meta.date_source);
+                    let shifted = apply_time_shift(meta.capture_dt, ts_h, ts_m, &ts_flt, &meta);
+                    if shifted != meta.capture_dt {
+                        meta.capture_dt = shifted;
+                        meta.date_source = format!("{} (posun)", meta.date_source);
+                    }
                 }
 
                 let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1383,6 +1413,8 @@ impl PhotoSorter {
                     is_corrupt,
                     sharpness: sharp,
                     dhash,
+                    partial_h,
+                    full_h: None,
                 }
             })
             .collect();
@@ -1463,8 +1495,8 @@ impl PhotoSorter {
                     .then_with(|| b.meta.pixel_count().cmp(&a.meta.pixel_count()))
                     .then_with(|| b.meta.file_size.cmp(&a.meta.file_size))
                     .then_with(|| {
-                        let ae = a.meta.date_source == "EXIF";
-                        let be = b.meta.date_source == "EXIF";
+                        let ae = a.meta.date_source.starts_with("EXIF");
+                        let be = b.meta.date_source.starts_with("EXIF");
                         be.cmp(&ae)
                     })
                     .then_with(|| {
@@ -1478,9 +1510,10 @@ impl PhotoSorter {
         }
 
         // Před-průchod pro přesné rozpoznání již existujících fotek v cíli před výpočtem událostí a sérií
+        // (uloží vypočtené hashe přímo do položky, aby se soubor nečetl z disku podruhé!)
         let mut prematched_existing: HashMap<PathBuf, PathBuf> = HashMap::new();
         if self.config.skip_already_in_dest && check_dups && self.config.dest_dir.exists() {
-            for item in &active_items {
+            for item in &mut active_items {
                 if corrupt_paths.contains(&item.entry.path) {
                     continue;
                 }
@@ -1493,13 +1526,17 @@ impl PhotoSorter {
                     prematched_existing.insert(item.entry.path.clone(), item.entry.path.clone());
                     continue;
                 }
-                let (m_opt, _, _, _) = dup_index.find_match(
+                let (m_opt, ph, fh, d_out) = dup_index.find_match_with_hashes(
                     &item.entry.path,
                     item.meta.file_size,
                     item.meta.is_video,
                     item.dhash,
-                    None,
+                    item.partial_h.take(),
+                    item.full_h.take(),
                 );
+                item.partial_h = ph;
+                item.full_h = fh;
+                item.dhash = d_out;
                 if let Some((orig, _)) = m_opt {
                     if orig.from_existing_dest {
                         prematched_existing.insert(item.entry.path.clone(), orig.target_file);
@@ -1717,17 +1754,18 @@ impl PhotoSorter {
 
             let mut matched_orig = None;
             let mut match_type = None;
-            let mut partial_h = None;
-            let mut full_h = None;
+            let mut partial_h = item.partial_h;
+            let mut full_h = item.full_h;
             let mut dh = item.dhash;
 
             if check_dups {
-                let (m_res, ph, fh, d_out) = dup_index.find_match(
+                let (m_res, ph, fh, d_out) = dup_index.find_match_with_hashes(
                     &path,
                     meta.file_size,
                     meta.is_video,
                     dh,
-                    None,
+                    partial_h,
+                    full_h,
                 );
                 partial_h = ph;
                 full_h = fh;

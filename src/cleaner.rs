@@ -357,7 +357,10 @@ pub fn action_delete_duplicate(pair: &DuplicatePair, use_recycle_bin: bool) -> s
     Ok(())
 }
 
-pub fn action_delete_original(pair: &DuplicatePair, use_recycle_bin: bool) -> std::io::Result<()> {
+pub fn action_delete_original(
+    pair: &DuplicatePair,
+    use_recycle_bin: bool,
+) -> std::io::Result<PathBuf> {
     let orig_parent = pair
         .original_path
         .parent()
@@ -367,10 +370,11 @@ pub fn action_delete_original(pair: &DuplicatePair, use_recycle_bin: bool) -> st
 
     if pair.in_dup_subfolder && pair.duplicate_path.exists() {
         let dup_parent = pair.duplicate_path.parent().map(|p| p.to_path_buf());
-        let _ = move_file_with_sidecars_unique(&pair.duplicate_path, &orig_parent)?;
+        let promoted = move_file_with_sidecars_unique(&pair.duplicate_path, &orig_parent)?;
         remove_dir_if_empty(dup_parent.as_deref());
+        return Ok(promoted);
     }
-    Ok(())
+    Ok(pair.duplicate_path.clone())
 }
 
 pub fn action_keep_both(pair: &DuplicatePair) -> std::io::Result<PathBuf> {
@@ -421,11 +425,12 @@ pub fn scan_preclean(
 
     if mode == "subfolders" && !find_blurry {
         let mut all_pairs = Vec::new();
+        let mut inspected_total = 0usize;
         for r in &clean_roots {
             if is_cancelled() {
                 break;
             }
-            let mut p = scan_dup_subfolders(
+            let (mut p, inspected) = scan_dup_subfolders(
                 r,
                 dup_folder_name,
                 check_visual,
@@ -434,10 +439,11 @@ pub fn scan_preclean(
                 &is_cancelled,
                 progress_cb,
             );
+            inspected_total += inspected;
             all_pairs.append(&mut p);
         }
         return PreCleanScanResult {
-            total_scanned: all_pairs.len(),
+            total_scanned: inspected_total.max(all_pairs.len()),
             duplicate_pairs: all_pairs,
             scored_photos: Vec::new(),
         };
@@ -756,7 +762,7 @@ pub fn scan_preclean(
                 if is_cancelled() {
                     break;
                 }
-                let mut p = scan_dup_subfolders(
+                let (mut p, _) = scan_dup_subfolders(
                     r,
                     dup_folder_name,
                     check_visual,
@@ -943,14 +949,14 @@ fn scan_dup_subfolders(
     include_videos: bool,
     is_cancelled: &dyn Fn() -> bool,
     progress_cb: Option<&(dyn Fn(usize, usize, &str) + Send + Sync)>,
-) -> Vec<DuplicatePair> {
+) -> (Vec<DuplicatePair>, usize) {
     let dup_l = dup_folder_name.trim().to_lowercase();
     let mut dup_dirs = Vec::new();
     let mut stack = vec![root_dir.to_path_buf()];
 
     while let Some(cur) = stack.pop() {
         if is_cancelled() {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let Ok(rd) = fs::read_dir(&cur) else {
             continue;
@@ -973,6 +979,7 @@ fn scan_dup_subfolders(
 
     dup_dirs.sort();
     let mut pairs = Vec::new();
+    let mut inspected_files = 0usize;
     let total_dirs = dup_dirs.len();
 
     for (idx, ddir) in dup_dirs.into_iter().enumerate() {
@@ -985,6 +992,7 @@ fn scan_dup_subfolders(
 
         let is_root_dups = ddir.parent() == Some(root_dir);
         let dup_files = collect_media_in_dir(&ddir, include_videos, true);
+        inspected_files += dup_files.len();
 
         for df in dup_files {
             if is_cancelled() {
@@ -1036,7 +1044,7 @@ fn scan_dup_subfolders(
         }
     }
 
-    pairs
+    (pairs, inspected_files)
 }
 
 fn find_best_original_for_dup(
