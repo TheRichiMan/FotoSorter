@@ -870,6 +870,10 @@ impl PhotoSorter {
                     };
                     let fpath = entry.path();
                     if ft.is_dir() {
+                        let fl = fname.to_lowercase();
+                        if fl == "_vyřazené" || fl == "_vyrazene" {
+                            continue;
+                        }
                         if !(skip_dest_subtree && is_path_inside(&fpath, dest_abs)) {
                             subdirs.push(fpath);
                         }
@@ -1084,6 +1088,8 @@ impl PhotoSorter {
             self.config.duplicates_folder_name.to_lowercase(),
             self.config.other_files_folder_name.to_lowercase(),
             self.config.corrupt_folder_name.to_lowercase(),
+            "_vyřazené".to_string(),
+            "_vyrazene".to_string(),
         ]
         .into_iter()
         .collect();

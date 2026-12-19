@@ -213,7 +213,8 @@ impl DuplicateIndex {
             if dh.is_none() {
                 dh = compute_dhash(path);
             }
-            if let Some(q_dh) = dh {
+            // Ploché snímky bez struktury (černá/bílá tma v kapse, dHash ~ 0 nebo ~ MAX) nesmí falešně splývat jako vizuální duplikáty
+            if let Some(q_dh) = dh.filter(|h| (2..=62).contains(&h.count_ones())) {
                 let mut best_idx: Option<usize> = None;
                 let mut best_dist = self.visual_threshold + 1;
 
@@ -299,7 +300,7 @@ impl DuplicateIndex {
         self.by_size.entry(file_size).or_default().push(idx);
 
         if self.check_visual && !is_video {
-            if let Some(dh_val) = dhash {
+            if let Some(dh_val) = dhash.filter(|h| (2..=62).contains(&h.count_ones())) {
                 self.visual_indices.push(idx);
                 for (b_i, &(shift, mask)) in DHASH_SLICES.iter().enumerate() {
                     let key = (dh_val >> shift) & mask;

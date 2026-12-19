@@ -19,14 +19,6 @@ fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
     v
 }
 
-#[cfg(windows)]
-fn to_wide_double_null(s: &std::ffi::OsStr) -> Vec<u16> {
-    let mut v: Vec<u16> = s.encode_wide().collect();
-    v.push(0);
-    v.push(0);
-    v
-}
-
 /// Rychlé jaderné kopírování na Windows (CopyFileW zachovává časová razítka i atributy bez uživatelské smyčky).
 pub fn fast_copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
@@ -53,6 +45,19 @@ pub fn send_to_recycle_bin(path: &Path) -> std::io::Result<()> {
     if !path.exists() {
         return Ok(());
     }
+    send_many_to_recycle_bin(&[path.to_path_buf()])
+}
+
+/// Dávkově přesune desítky až tisíce souborů do Koše Windows v jediném rychlém systémovém volání (po dávkách 200 cest).
+pub fn send_many_to_recycle_bin(paths: &[std::path::PathBuf]) -> std::io::Result<()> {
+    let existing: Vec<&Path> = paths
+        .iter()
+        .map(|p| p.as_path())
+        .filter(|p| p.exists())
+        .collect();
+    if existing.is_empty() {
+        return Ok(());
+    }
     #[cfg(windows)]
     {
         use windows::core::PCWSTR;
@@ -62,36 +67,45 @@ pub fn send_to_recycle_bin(path: &Path) -> std::io::Result<()> {
             FO_DELETE, SHFILEOPSTRUCTW,
         };
 
-        let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        // Strip \\?\ prefix from canonicalize, SHFileOperationW expects standard DOS path
-        let clean_str = abs.to_string_lossy();
-        let stripped = clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str);
-        let wide = to_wide_double_null(std::ffi::OsStr::new(stripped));
+        for chunk in existing.chunks(200) {
+            let mut multi_wide: Vec<u16> = Vec::with_capacity(chunk.len() * 128 + 2);
+            for p in chunk {
+                let abs = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                let clean_str = abs.to_string_lossy();
+                let stripped = clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str);
+                multi_wide.extend(std::ffi::OsStr::new(stripped).encode_wide());
+                multi_wide.push(0);
+            }
+            multi_wide.push(0); // Dvojitá nula na konci seznamu pro SHFileOperationW
 
-        let mut op = SHFILEOPSTRUCTW {
-            hwnd: HWND(std::ptr::null_mut()),
-            wFunc: FO_DELETE,
-            pFrom: PCWSTR(wide.as_ptr()),
-            pTo: PCWSTR::null(),
-            fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_NOERRORUI.0)
-                as u16,
-            fAnyOperationsAborted: false.into(),
-            hNameMappings: std::ptr::null_mut(),
-            lpszProgressTitle: PCWSTR::null(),
-        };
+            let mut op = SHFILEOPSTRUCTW {
+                hwnd: HWND(std::ptr::null_mut()),
+                wFunc: FO_DELETE,
+                pFrom: PCWSTR(multi_wide.as_ptr()),
+                pTo: PCWSTR::null(),
+                fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_NOERRORUI.0)
+                    as u16,
+                fAnyOperationsAborted: false.into(),
+                hNameMappings: std::ptr::null_mut(),
+                lpszProgressTitle: PCWSTR::null(),
+            };
 
-        let code = unsafe { SHFileOperationW(&mut op) };
-        if code != 0 || op.fAnyOperationsAborted.as_bool() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("Nepodařilo se přesunout soubor do Koše Windows (kód {code})."),
-            ));
+            let code = unsafe { SHFileOperationW(&mut op) };
+            if code != 0 || op.fAnyOperationsAborted.as_bool() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("Nepodařilo se přesunout soubory do Koše Windows (kód {code})."),
+                ));
+            }
         }
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        fs::remove_file(path)
+        for p in existing {
+            fs::remove_file(p)?;
+        }
+        Ok(())
     }
 }
 

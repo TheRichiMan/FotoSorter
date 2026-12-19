@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use chrono::NaiveDate;
 use fototridic::albums::{extract_specific_album_name, is_generic_folder_name};
 use fototridic::cleaner::{
-    action_delete_duplicate, action_delete_original, action_keep_both, scan_duplicate_pairs,
+    action_delete_duplicate, action_delete_files_bulk, action_delete_original, action_keep_both,
+    action_separate_file_aside, action_separate_files_bulk, scan_duplicate_pairs, scan_preclean,
+    QUARANTINE_DIRNAME,
 };
 use fototridic::geocoder::{OfflineGeocoder, OfflineLocation};
 use fototridic::sorter::{
@@ -486,4 +488,132 @@ fn test_duplicate_cleaner_scan_and_promotion_actions() {
     assert!(promoted.exists());
     assert_eq!(promoted.parent(), Some(root.as_path()));
     assert!(!dup_sub.exists());
+}
+
+#[test]
+fn test_preclean_duplicates_and_blurry_before_sorting() {
+    let tmp = TempTestDir::new("preclean_flow");
+    let raw1 = tmp.path.join("zaloha_1");
+    let raw2 = tmp.path.join("zaloha_2");
+    let sorted_dst = tmp.path.join("vytrizeno");
+
+    // 2 ostré unikátní fotky
+    let sharp1 = raw1.join("2024-05-10_10-00-00_hlavni1.jpg");
+    let sharp2 = raw2.join("2024-05-12_14-30-00_hlavni2.jpg");
+    write_sharp_jpeg(&sharp1, 800, 600, 17);
+    write_sharp_jpeg(&sharp2, 800, 600, 29);
+
+    // Přesný duplikát napříč dvěma různými složkami + sidecar .xmp
+    let exact_dup = raw2.join("DCIM").join("2024-05-10_10-00-00_kopie.jpg");
+    fs::create_dir_all(exact_dup.parent().unwrap()).unwrap();
+    fs::copy(&sharp1, &exact_dup).unwrap();
+    fs::write(raw2.join("DCIM").join("2024-05-10_10-00-00_kopie.xmp"), b"<xmp/>").unwrap();
+
+    // Zmenšený vizuální duplikát napříč složkami
+    let small_vis = image::open(&sharp2)
+        .unwrap()
+        .resize_exact(400, 300, image::imageops::FilterType::Triangle);
+    let vis_dup = raw1.join("2024-05-12_14-30-00_mensikopie.jpg");
+    small_vis.save_with_format(&vis_dup, ImageFormat::Jpeg).unwrap();
+
+    // 2 rozmazané fotky + 1 poškozený soubor
+    let blurry_aside = raw1.join("Podslozka").join("2024-05-15_09-00-00_mazanice1.jpg");
+    let blurry_del = raw2.join("2024-05-16_09-00-00_mazanice2.jpg");
+    write_blurry_jpeg(&blurry_aside, 640, 480, 110);
+    fs::write(
+        raw1.join("Podslozka").join("2024-05-15_09-00-00_mazanice1.xmp"),
+        b"<xmp-blur/>",
+    )
+    .unwrap();
+    write_blurry_jpeg(&blurry_del, 640, 480, 130);
+
+    let broken = raw2.join("2024-05-17_09-00-00_vadny.jpg");
+    fs::write(&broken, b"CORRUPT_NOT_JPEG").unwrap();
+
+    // Jednoprůchodový sken předčištění přes obě složky najednou
+    let scan = scan_preclean(
+        &[raw1.clone(), raw2.clone()],
+        "all",
+        "duplikáty",
+        true,
+        true,
+        5,
+        true,
+        true,
+        None,
+        None,
+        None,
+    );
+
+    assert_eq!(scan.total_scanned, 7);
+    assert_eq!(scan.duplicate_pairs.len(), 2);
+
+    // Ověření živého prahu ostrosti (poškozený + 2 rozmazané pod prahem 65, zatímco ostré mají >> 500)
+    let active_blur: Vec<_> = scan
+        .scored_photos
+        .iter()
+        .take_while(|p| p.is_corrupt || p.sharpness < 65.0)
+        .collect();
+    assert_eq!(active_blur.len(), 3);
+    assert!(active_blur[0].is_corrupt);
+
+    // 1) Hromadně oddělit všechny duplikáty bokem do _Vyřazené\Duplikáty
+    let dup_to_move: Vec<_> = scan
+        .duplicate_pairs
+        .iter()
+        .map(|p| (p.duplicate_path.clone(), p.dup_root.clone()))
+        .collect();
+    let (moved_dups, dup_errs, _) =
+        action_separate_files_bulk(&dup_to_move, None, "Duplikáty", true);
+    assert_eq!(moved_dups, 2);
+    assert_eq!(dup_errs, 0);
+    assert!(!exact_dup.exists());
+    assert!(!vis_dup.exists());
+    assert!(
+        raw2.join(QUARANTINE_DIRNAME)
+            .join("Duplikáty")
+            .join("DCIM")
+            .join("2024-05-10_10-00-00_kopie.jpg")
+            .exists()
+    );
+    assert!(
+        raw2.join(QUARANTINE_DIRNAME)
+            .join("Duplikáty")
+            .join("DCIM")
+            .join("2024-05-10_10-00-00_kopie.xmp")
+            .exists()
+    );
+
+    // 2) Oddělit první rozmazanou fotku + poškozenou fotku bokem, druhou rozmazanou smazat
+    action_separate_file_aside(&blurry_aside, Some(&raw1), None, "Rozmazané", true).unwrap();
+    action_separate_file_aside(&broken, Some(&raw2), None, "Poškozené", true).unwrap();
+    let (del_cnt, del_errs) = action_delete_files_bulk(&[blurry_del.clone()], false);
+    assert_eq!(del_cnt, 1);
+    assert_eq!(del_errs, 0);
+    assert!(!blurry_del.exists());
+    assert!(
+        raw1.join(QUARANTINE_DIRNAME)
+            .join("Rozmazané")
+            .join("Podslozka")
+            .join("2024-05-15_09-00-00_mazanice1.xmp")
+            .exists()
+    );
+
+    // 3) Následné běžné třídění automaticky přeskočí složky _Vyřazené a vytřídí jen čisté originály!
+    let sorter = PhotoSorter::new(SortConfig {
+        source_dirs: vec![raw1, raw2],
+        dest_dir: sorted_dst.clone(),
+        primary_mode: "time_only".to_string(),
+        time_format: "Y/M".to_string(),
+        album_mode: "ignore".to_string(),
+        ..SortConfig::default()
+    });
+    let (mut plan, mut stats) = sorter.build_plan(None, None);
+    sorter.execute_plan(&mut plan, &mut stats, None, None);
+
+    assert_eq!(stats.total_found, 2);
+    assert_eq!(stats.originals_count, 2);
+    assert_eq!(stats.processed_ok, 2);
+    assert!(sorted_dst.join("2024").join("05").join("2024-05-10_10-00-00_hlavni1.jpg").exists());
+    assert!(sorted_dst.join("2024").join("05").join("2024-05-12_14-30-00_hlavni2.jpg").exists());
 }

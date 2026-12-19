@@ -24,8 +24,9 @@ Vysokovýkonný nativní program v jazyce **Rust** pro Windows 10/11 k bleskové
   - Oddělení **Screenshotů** a obrázků z chatů (**WhatsApp, Messenger, Instagram, Telegram…**).
   - Obnova data a GPS z přiložených **Google Takeout `.json`** souborů, párování **`.xmp` / `.aae`** sidecarů, posun času (Time Shift) a volitelná **2. záložní kopie** na další disk.
   - Oddělení ostatních souborů mimo fotek a videí (`PDF`, `DOCX`, `ZIP`…) do složky `Ostatní_soubory` se zachováním původní stromové struktury podsložek.
-- **Čistič duplikátů + vestavěný GPU Prohlížeč fotek**
-  - Porovnání Originál vs. Duplikát vedle sebe s klávesovými zkratkami (`D` / `O` / `K`) a bezpečným mazáním do **Koše Windows**.
+- **Předčištění před tříděním (Duplikáty & Rozmazané fotky) + GPU Prohlížeč fotek**
+  - V jediném paralelním průchodu prohledá libovolný počet surových složek ještě **před samotným tříděním** a najde přesné i podobné duplikáty napříč složkami spolu s rozmazanými a nečitelnými fotkami.
+  - Posuvník **Práh ostrosti** filtruje rozmazané snímky okamžitě v reálném čase (`0 ms`) bez nového čtení z disku; duplikáty i rozmazané fotky lze **1 klikem hromadně oddělit bokem** do složky `_Vyřazené` (kterou následné třídění automaticky přeskočí) nebo hromadně přesunout do **Koše Windows**, případně projít ručně vedle sebe (`D` / `M` / `O` / `K`).
   - Vestavěný OpenGL **Prohlížeč fotek** s asynchronním načítáním a LRU cache, plynulým zoomem kolečkem myši přímo pod kurzor, posunem, rotací (`R`), EXIF HUD panelem (`I`) a mazáním do Koše (`Del`).
 - **Živý přehled průběhu, ETA a žurnál pro vrácení zpět (Undo)**
   - Virtualizovaná tabulka zvládající 100 000+ položek při 60+ FPS, výpočet zbývajícího času (`zbývá cca …`) a rychlosti (`soub./s`), export do CSV (UTF-8 BOM pro Excel) a návrat poslední operace jedním klikem.
