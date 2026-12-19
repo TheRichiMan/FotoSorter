@@ -12,6 +12,8 @@ use fototridic::geocoder::{OfflineGeocoder, OfflineLocation};
 use fototridic::sorter::{
     build_relative_folder, export_plan_to_csv, undo_last_run, PhotoSorter, SortConfig,
 };
+use fototridic::viewer::scan_photo_folders_tree;
+use fototridic::wic_win32::{decode_rgba_for_viewer, fast_copy_file};
 use image::{ImageFormat, Rgb, RgbImage};
 
 struct TempTestDir {
@@ -616,4 +618,95 @@ fn test_preclean_duplicates_and_blurry_before_sorting() {
     assert_eq!(stats.processed_ok, 2);
     assert!(sorted_dst.join("2024").join("05").join("2024-05-10_10-00-00_hlavni1.jpg").exists());
     assert!(sorted_dst.join("2024").join("05").join("2024-05-12_14-30-00_hlavni2.jpg").exists());
+}
+
+#[test]
+fn test_viewer_folder_tree_and_rgba_decoder_thumbnails() {
+    let tmp = TempTestDir::new("viewer_tree");
+    let archive = tmp.path.join("archiv");
+
+    let p1 = archive.join("2023").join("12").join("vanoce1.jpg");
+    let p2 = archive.join("2024").join("05").join("kveten1.jpg");
+    let p3 = archive.join("2024").join("05").join("kveten2.jpg");
+    let p4 = archive.join("2024").join("06").join("Dovolená").join("more.jpg");
+    fs::create_dir_all(archive.join("Prazdna_slozka")).unwrap();
+
+    write_sharp_jpeg(&p1, 1200, 800, 1);
+    write_sharp_jpeg(&p2, 1200, 800, 2);
+    write_sharp_jpeg(&p3, 1200, 800, 3);
+    write_sharp_jpeg(&p4, 1200, 800, 4);
+
+    let folders = scan_photo_folders_tree(&archive, 500);
+    assert_eq!(folders.len(), 3);
+    assert_eq!(folders[0].rel_display, r"2023\12");
+    assert_eq!(folders[0].photo_count, 1);
+    assert_eq!(folders[1].rel_display, r"2024\05");
+    assert_eq!(folders[1].photo_count, 2);
+    assert_eq!(folders[2].rel_display, r"2024\06\Dovolená");
+    assert_eq!(folders[2].photo_count, 1);
+
+    // Ověření rychlého dekódování filmové miniatury (160 px) i plného náhledu (2560 px)
+    let (thumb_rgba, ow, oh) = decode_rgba_for_viewer(&p1, Some(160)).expect("thumb decode");
+    assert_eq!((ow, oh), (1200, 800));
+    assert_eq!(thumb_rgba.width(), 160);
+    assert_eq!(thumb_rgba.height(), 107);
+
+    let (full_rgba, ow2, oh2) = decode_rgba_for_viewer(&p1, Some(2560)).expect("full decode");
+    assert_eq!((ow2, oh2), (1200, 800));
+    assert_eq!(full_rgba.dimensions(), (1200, 800));
+}
+
+#[test]
+fn test_high_res_motion_blur_detection_and_copy_overwrite_protection() {
+    let tmp = TempTestDir::new("hires_blur_safety");
+    let dir = tmp.path.join("photos");
+    fs::create_dir_all(&dir).unwrap();
+
+    // Ostrá 2400×1800 fotka s kontrastními objekty vs. tatáž scéna rozmazaná pohybem (blur)
+    let sharp_p = dir.join("sharp_hires.jpg");
+    let blur_p = dir.join("motion_blur_hires.jpg");
+
+    let mut sharp_img = RgbImage::new(2400, 1800);
+    for y in 0..1800u32 {
+        for x in 0..2400u32 {
+            let v = if ((x / 40) + (y / 40)) % 2 == 0 { 220u8 } else { 40u8 };
+            sharp_img.put_pixel(x, y, Rgb([v, v.saturating_sub(15), v]));
+        }
+    }
+    sharp_img.save_with_format(&sharp_p, ImageFormat::Jpeg).unwrap();
+
+    let dyn_blur = image::DynamicImage::ImageRgb8(sharp_img).blur(12.0);
+    dyn_blur.save_with_format(&blur_p, ImageFormat::Jpeg).unwrap();
+
+    let scan = scan_preclean(
+        &[dir.clone()],
+        "all",
+        "duplikáty",
+        false,
+        false,
+        5,
+        true,
+        false,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(scan.scored_photos.len(), 2);
+    assert_eq!(scan.scored_photos[0].path, blur_p);
+    assert!(
+        scan.scored_photos[0].sharpness < 100.0,
+        "Rozmazaná 4MPx fotka musí mít ostrost pod 100, naměřeno: {}",
+        scan.scored_photos[0].sharpness
+    );
+    assert!(
+        scan.scored_photos[1].sharpness > 300.0,
+        "Ostrá 4MPx fotka musí mít ostrost nad 300, naměřeno: {}",
+        scan.scored_photos[1].sharpness
+    );
+
+    // Ověření, že fast_copy_file nikdy nepřepíše již existující cílový soubor
+    let existing_dst = tmp.path.join("existing.jpg");
+    fs::write(&existing_dst, b"ORIGINAL_PROTECTED_BYTES").unwrap();
+    assert!(fast_copy_file(&sharp_p, &existing_dst).is_err());
+    assert_eq!(fs::read(&existing_dst).unwrap(), b"ORIGINAL_PROTECTED_BYTES");
 }

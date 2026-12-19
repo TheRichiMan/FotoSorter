@@ -1,7 +1,8 @@
 //! Nativní Win32 operace (CopyFileW, Koš Windows SHFileOperationW, volné místo na disku)
 //! a SIMD / Windows Imaging Component (WIC) dekodér obrázků (JPEG, PNG, WebP, TIFF, HEIC i RAW).
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 
 use image::{DynamicImage, GrayImage, RgbaImage};
@@ -19,7 +20,7 @@ fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
     v
 }
 
-/// Rychlé jaderné kopírování na Windows (CopyFileW zachovává časová razítka i atributy bez uživatelské smyčky).
+/// Rychlé jaderné kopírování na Windows (CopyFileW zachovává časová razítka i atributy a díky FailIfExists=true nikdy nepřepíše cizí soubor).
 pub fn fast_copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
@@ -31,11 +32,17 @@ pub fn fast_copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
         if s_str.len() < 248 && d_str.len() < 248 {
             let sw = to_wide_null(s_str);
             let dw = to_wide_null(d_str);
-            let ok = unsafe { CopyFileW(PCWSTR(sw.as_ptr()), PCWSTR(dw.as_ptr()), false) };
+            let ok = unsafe { CopyFileW(PCWSTR(sw.as_ptr()), PCWSTR(dw.as_ptr()), true) };
             if ok.is_ok() {
                 return Ok(());
             }
         }
+    }
+    if dst.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "Cílový soubor již existuje",
+        ));
     }
     fs::copy(src, dst).map(|_| ())
 }
@@ -382,6 +389,76 @@ pub fn decode_gray_fast(path: &Path, max_side: u32) -> Option<GrayImage> {
     decode_gray_from_bytes_or_path(&bytes, path, orientation, max_side).map(|(g, _, _)| g)
 }
 
+/// Bleskové celočíselné zmenšení RGBA obrázku pro miniatury a filmový pás bez alokace plovoucích mezibufferů.
+pub fn fast_downscale_rgba(src: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
+    let (sw, sh) = (src.width() as usize, src.height() as usize);
+    let (dw, dh) = (dst_w.max(1) as usize, dst_h.max(1) as usize);
+    if sw == dw && sh == dh {
+        return src.clone();
+    }
+    let raw = src.as_raw();
+    let mut out = vec![0u8; dw * dh * 4];
+
+    for dy in 0..dh {
+        let y0 = (dy * sh) / dh;
+        let y1 = (((dy + 1) * sh) / dh).max(y0 + 1).min(sh);
+        // Pro obří fotky (např. 6000×4000 -> 160×106) vzorkujeme uvnitř bloku s krokem max 4 body pro mikrosekundovou rychlost
+        let step_y = ((y1 - y0) / 4).max(1);
+        for dx in 0..dw {
+            let x0 = (dx * sw) / dw;
+            let x1 = (((dx + 1) * sw) / dw).max(x0 + 1).min(sw);
+            let step_x = ((x1 - x0) / 4).max(1);
+            let mut r_sum = 0u32;
+            let mut g_sum = 0u32;
+            let mut b_sum = 0u32;
+            let mut a_sum = 0u32;
+            let mut cnt = 0u32;
+
+            let mut sy = y0;
+            while sy < y1 {
+                let row_off = sy * sw * 4;
+                let mut sx = x0;
+                while sx < x1 {
+                    let p = row_off + sx * 4;
+                    r_sum += raw[p] as u32;
+                    g_sum += raw[p + 1] as u32;
+                    b_sum += raw[p + 2] as u32;
+                    a_sum += raw[p + 3] as u32;
+                    cnt += 1;
+                    sx += step_x;
+                }
+                sy += step_y;
+            }
+            let out_p = (dy * dw + dx) * 4;
+            let half = cnt >> 1;
+            out[out_p] = ((r_sum + half) / cnt) as u8;
+            out[out_p + 1] = ((g_sum + half) / cnt) as u8;
+            out[out_p + 2] = ((b_sum + half) / cnt) as u8;
+            out[out_p + 3] = ((a_sum + half) / cnt) as u8;
+        }
+    }
+
+    RgbaImage::from_raw(dw as u32, dh as u32, out).unwrap()
+}
+
+fn oriented_dims(w: u32, h: u32, orientation: u32) -> (u32, u32) {
+    if matches!(orientation, 5..=8) {
+        (h, w)
+    } else {
+        (w, h)
+    }
+}
+
+fn read_header_exif_orientation(path: &Path) -> u32 {
+    let Ok(mut f) = File::open(path) else {
+        return 1;
+    };
+    let mut head = vec![0u8; 64 * 1024];
+    let n = f.read(&mut head).unwrap_or(0);
+    head.truncate(n);
+    crate::metadata::quick_exif_orientation(&head)
+}
+
 /// Načte RGBA obrázek (otočený podle EXIF orientace) pro GPU náhled nebo vestavěný Prohlížeč fotek!
 pub fn decode_rgba_for_viewer(path: &Path, max_side: Option<u32>) -> Option<(RgbaImage, u32, u32)> {
     let ext = path
@@ -402,45 +479,57 @@ pub fn decode_rgba_for_viewer(path: &Path, max_side: Option<u32>) -> Option<(Rgb
                 if dec.decode_headers().is_ok() {
                     if let Some((w, h)) = dec.dimensions() {
                         if let Ok(pixels) = dec.decode() {
-                            if let Some(rgba) = RgbaImage::from_raw(w as u32, h as u32, pixels) {
-                                let mut dyn_img = DynamicImage::ImageRgba8(rgba);
+                            if let Some(mut rgba) = RgbaImage::from_raw(w as u32, h as u32, pixels) {
                                 if let Some(limit) = max_side {
-                                    if dyn_img.width().max(dyn_img.height()) > limit {
-                                        dyn_img = dyn_img.thumbnail(limit, limit);
+                                    let m = rgba.width().max(rgba.height());
+                                    if m > limit && limit > 0 {
+                                        let scale = (limit as f32) / (m as f32);
+                                        let nw = ((rgba.width() as f32) * scale).round().max(1.0) as u32;
+                                        let nh = ((rgba.height() as f32) * scale).round().max(1.0) as u32;
+                                        rgba = fast_downscale_rgba(&rgba, nw, nh);
                                     }
                                 }
-                                let final_rgba = apply_exif_orientation_rgba(dyn_img, orientation);
-                                return Some((final_rgba, w as u32, h as u32));
+                                let final_rgba = apply_exif_orientation_rgba(
+                                    DynamicImage::ImageRgba8(rgba),
+                                    orientation,
+                                );
+                                let (dw, dh) = oriented_dims(w as u32, h as u32, orientation);
+                                return Some((final_rgba, dw, dh));
                             }
                         }
                     }
                 }
             }
-            if let Ok(mut dyn_img) = image::load_from_memory(&bytes) {
+            if let Ok(dyn_img) = image::load_from_memory(&bytes) {
                 let (ow, oh) = (dyn_img.width(), dyn_img.height());
+                let mut rgba = dyn_img.into_rgba8();
                 if let Some(limit) = max_side {
-                    if ow.max(oh) > limit {
-                        dyn_img = dyn_img.thumbnail(limit, limit);
+                    let m = rgba.width().max(rgba.height());
+                    if m > limit && limit > 0 {
+                        let scale = (limit as f32) / (m as f32);
+                        let nw = ((rgba.width() as f32) * scale).round().max(1.0) as u32;
+                        let nh = ((rgba.height() as f32) * scale).round().max(1.0) as u32;
+                        rgba = fast_downscale_rgba(&rgba, nw, nh);
                     }
                 }
-                let final_rgba = apply_exif_orientation_rgba(dyn_img, orientation);
-                return Some((final_rgba, ow, oh));
+                let final_rgba =
+                    apply_exif_orientation_rgba(DynamicImage::ImageRgba8(rgba), orientation);
+                let (dw, dh) = oriented_dims(ow, oh, orientation);
+                return Some((final_rgba, dw, dh));
             }
         }
     }
 
     // HEIC, HEIF, RAW (.CR2, .CR3, .NEF, .ARW, .DNG, .ORF, .RW2...) přes WIC kodeky Windows
     if let Some((rgba, ow, oh)) = wic_decode_rgba(path, max_side) {
-        let orient = fs::read(path)
-            .ok()
-            .map(|b| crate::metadata::quick_exif_orientation(&b))
-            .unwrap_or(1);
+        let orient = read_header_exif_orientation(path);
         let final_rgba = if orient > 1 {
             apply_exif_orientation_rgba(DynamicImage::ImageRgba8(rgba), orient)
         } else {
             rgba
         };
-        return Some((final_rgba, ow, oh));
+        let (dw, dh) = oriented_dims(ow, oh, orient);
+        return Some((final_rgba, dw, dh));
     }
 
     None

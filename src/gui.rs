@@ -47,6 +47,13 @@ pub enum ActiveTab {
     Viewer,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunningJob {
+    Sorting,
+    Undo,
+    PreClean,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CleanerSubView {
     Duplicates,
@@ -226,6 +233,7 @@ pub struct FotoTridicApp {
 
     // Stav běhu na pozadí
     is_running: bool,
+    running_job: Option<RunningJob>,
     cancel_flag: Arc<AtomicBool>,
     worker_tx: Sender<WorkerEvent>,
     worker_rx: Receiver<WorkerEvent>,
@@ -285,6 +293,7 @@ impl FotoTridicApp {
             settings,
             dest_dir_text,
             is_running: false,
+            running_job: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             worker_tx,
             worker_rx,
@@ -444,6 +453,7 @@ impl FotoTridicApp {
         cfg.dry_run = dry_run;
 
         self.is_running = true;
+        self.running_job = Some(RunningJob::Sorting);
         self.status_banner = None;
         self.logs.clear();
         self.progress_fraction = 0.0;
@@ -510,6 +520,7 @@ impl FotoTridicApp {
         }
 
         self.is_running = true;
+        self.running_job = Some(RunningJob::Undo);
         self.progress_fraction = 0.5;
         self.progress_headline = "Vracím poslední akci…".to_string();
         self.progress_detail = dest.to_string_lossy().to_string();
@@ -574,6 +585,7 @@ impl FotoTridicApp {
         self.save_settings();
 
         self.is_running = true;
+        self.running_job = Some(RunningJob::PreClean);
         self.cleaner_finished_once = false;
         self.cleaner_last_cancelled = false;
         self.cleaner_pairs.clear();
@@ -771,6 +783,7 @@ impl FotoTridicApp {
                     cancelled,
                 } => {
                     self.is_running = false;
+                    self.running_job = None;
                     self.progress_fraction = if cancelled { 0.0 } else { 1.0 };
                     self.progress_eta_speed = format!("hotovo za {elapsed_secs:.2} s");
                     if cancelled {
@@ -811,6 +824,7 @@ impl FotoTridicApp {
                 }
                 WorkerEvent::UndoFinished { message } => {
                     self.is_running = false;
+                    self.running_job = None;
                     self.progress_fraction = 1.0;
                     self.progress_headline = message.clone();
                     self.progress_detail.clear();
@@ -858,6 +872,7 @@ impl FotoTridicApp {
                     auto_moved_blurry,
                 } => {
                     self.is_running = false;
+                    self.running_job = None;
                     self.cleaner_finished_once = !cancelled;
                     self.cleaner_last_cancelled = cancelled;
                     self.progress_fraction = if cancelled { 0.0 } else { 1.0 };
@@ -2403,7 +2418,7 @@ impl FotoTridicApp {
         ui.add_space(4.0);
 
         // NEPŘEHLÉDNUTELNÝ PANEL STAVU: BĚŽÍ vs. HOTOVO!
-        if self.is_running {
+        if self.is_running && self.running_job == Some(RunningJob::PreClean) {
             egui::Frame::none()
                 .fill(Color32::from_rgba_unmultiplied(29, 78, 216, 40))
                 .stroke(Stroke::new(2.0_f32, Color32::from_rgb(59, 130, 246)))
@@ -2438,6 +2453,12 @@ impl FotoTridicApp {
                             .animate(true),
                     );
                 });
+            ui.add_space(4.0);
+        } else if self.is_running {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Na pozadí právě probíhá hlavní třídění (průběh najdete ve 3. záložce).");
+            });
             ui.add_space(4.0);
         } else if self.cleaner_finished_once {
             egui::Frame::none()
@@ -3314,7 +3335,14 @@ impl eframe::App for FotoTridicApp {
                     } else {
                         Some(dest_p.as_path())
                     };
-                    self.viewer.show_ui(ui, ctx, shortcut, true);
+                    let mut extra_roots = self.settings.config.source_dirs.clone();
+                    for cd in &self.settings.cleaner_dirs {
+                        if !extra_roots.iter().any(|p| norm_path_key(p) == norm_path_key(cd)) {
+                            extra_roots.push(cd.clone());
+                        }
+                    }
+                    self.viewer
+                        .show_ui(ui, ctx, shortcut, &extra_roots, true);
                 }
             });
 
@@ -3387,8 +3415,8 @@ fn render_cleaner_card(
             let avail_w = ui.available_width().max(120.0);
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(avail_w, img_area_h), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(rect, 4.0, Color32::from_rgb(22, 24, 29));
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 4.0, Color32::from_rgb(22, 24, 29));
 
             if let Some((tex, _)) = thumbs.get_or_request(path, ctx) {
                 let tsize = tex.size_vec2();
@@ -3396,14 +3424,14 @@ fn render_cleaner_card(
                     .min((rect.height() - 8.0) / tsize.y)
                     .min(1.0);
                 let draw_rect = egui::Rect::from_center_size(rect.center(), tsize * scale);
-                ui.painter().image(
+                painter.image(
                     tex.id(),
                     draw_rect,
                     egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
                     Color32::WHITE,
                 );
             } else {
-                ui.painter().text(
+                painter.text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
                     if is_photo_ext(&ext_lower(path)) {
