@@ -39,20 +39,42 @@ impl Drop for TempTestDir {
     }
 }
 
-/// Vytvoří ostrý šachovnicový JPEG (vysoký rozptyl Laplaciánu, unikátní dHash podle `seed`).
+/// Vytvoří ostrý testovací JPEG s unikátní velkoplošnou kompozicí podle `seed` i ostrými hranami (vysoký Laplacián).
 fn write_sharp_jpeg(path: &Path, w: u32, h: u32, seed: u32) {
     if let Some(p) = path.parent() {
         fs::create_dir_all(p).unwrap();
     }
     let mut img = RgbImage::new(w, h);
+    let cx = (((seed.wrapping_mul(73)) % 70) + 15) as f32 / 100.0;
+    let cy = (((seed.wrapping_mul(41)) % 70) + 15) as f32 / 100.0;
+    let freq_x = ((seed % 5) + 2) as f32;
+    let freq_y = (((seed / 3) % 5) + 2) as f32;
+    let inv = (seed & 1) == 1;
+
     for y in 0..h {
+        let fy = (y as f32) / (h.max(1) as f32);
         for x in 0..w {
-            let bx = (x / 12).wrapping_add(seed);
-            let by = (y / 12).wrapping_mul(seed.max(1));
-            let hi = ((bx ^ by) & 1) == 0;
-            let r = if hi { 235 } else { 20 };
-            let g = ((x * 3 + seed * 17) % 200) as u8;
-            let b = if hi { 40 } else { 210 };
+            let fx = (x as f32) / (w.max(1) as f32);
+            let dx = fx - cx;
+            let dy = fy - cy;
+            let spot = ((dx * dx + dy * dy).sqrt() < 0.26) ^ inv;
+            let wave = ((fx * freq_x * std::f32::consts::PI).cos()
+                * (fy * freq_y * std::f32::consts::PI).sin())
+                > 0.0;
+            let fine = (((x / 10) + (y / 10) + seed) & 1) == 0;
+            let base: u8 = match (spot, wave, fine) {
+                (true, true, true) => 245,
+                (true, true, false) => 195,
+                (true, false, true) => 170,
+                (true, false, false) => 125,
+                (false, true, true) => 130,
+                (false, true, false) => 80,
+                (false, false, true) => 65,
+                (false, false, false) => 18,
+            };
+            let r = base;
+            let g = base.saturating_sub(((seed * 13) % 40) as u8);
+            let b = base.saturating_add(((seed * 7) % 30) as u8);
             img.put_pixel(x, y, Rgb([r, g, b]));
         }
     }
@@ -879,4 +901,108 @@ fn test_click_to_keep_right_duplicate_separates_left_original_aside() {
             .join("2024-05-01_10-00-00_orig.xmp")
             .exists()
     );
+}
+
+#[test]
+fn test_drive_root_skips_recycle_bin_thumb_caches_and_filters_exif_modified_copies() {
+    let tmp = TempTestDir::new("drive_root_13copies");
+    let fake_d_drive = tmp.path.join("D_drive");
+    let sorted_e = tmp.path.join("E_Fotky_Tridene");
+
+    // 1) Smazané fotky v $RECYCLE.BIN, Synology @eaDir miniatury, Android .thumbnails a macOS ._ soubory -> musí se 100% ignorovat!
+    write_sharp_jpeg(
+        &fake_d_drive.join("$RECYCLE.BIN").join("S-1-5-21").join("$R123456.jpg"),
+        800,
+        600,
+        91,
+    );
+    write_sharp_jpeg(
+        &fake_d_drive.join("System Volume Information").join("restore.jpg"),
+        800,
+        600,
+        92,
+    );
+    write_sharp_jpeg(
+        &fake_d_drive.join("Zaloha").join("@eaDir").join("SYNOPHOTO_THUMB_M.jpg"),
+        640,
+        480,
+        93,
+    );
+    write_sharp_jpeg(
+        &fake_d_drive.join("Mobil").join(".thumbnails").join("thumb_01.jpg"),
+        320,
+        240,
+        94,
+    );
+    fs::write(fake_d_drive.join("Zaloha").join("._pes.jpg"), b"APPLEDOUBLE_RESOURCE").unwrap();
+    fs::write(fake_d_drive.join("Zaloha").join("Thumbs.db"), b"WIN_THUMBS_DB").unwrap();
+
+    // 2) 13 kopií realistické scény (tmavé pozadí vlevo, světlý objekt uprostřed, světlý parapet dole, závěs vpravo)
+    // rozesetých v různých zálohách s RŮZNÝMI EXIF hlavičkami / velikostmi v bajtech / rozlišením
+    let master = fake_d_drive.join("Zaloha_Hlavni").join("2024-05-20_14-00-00_master.jpg");
+    fs::create_dir_all(master.parent().unwrap()).unwrap();
+    let (mw, mh) = (1200u32, 900u32);
+    let mut scene = RgbImage::new(mw, mh);
+    for y in 0..mh {
+        for x in 0..mw {
+            let fx = (x as f32) / (mw as f32);
+            let fy = (y as f32) / (mh as f32);
+            let dx = fx - 0.50;
+            let dy = fy - 0.45;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let px = if fy > 0.72 {
+                // Světlý parapet dole
+                Rgb([225, 222, 215])
+            } else if dist < 0.23 {
+                // Světlý pes uprostřed
+                let shade = (215.0 - dist * 260.0).clamp(120.0, 230.0) as u8;
+                Rgb([shade, shade.saturating_sub(25), shade.saturating_sub(65)])
+            } else if fx > 0.72 {
+                // Závěs vpravo
+                let fold = (((fx * 45.0).sin() * 25.0) + 95.0) as u8;
+                Rgb([fold, fold + 10, fold + 15])
+            } else {
+                // Tmavá místnost vlevo
+                Rgb([18, 20, 16])
+            };
+            scene.put_pixel(x, y, px);
+        }
+    }
+    scene.save_with_format(&master, ImageFormat::Jpeg).unwrap();
+    inject_test_exif_app1(&master, 1, 1200, 900, "Canon PowerShot");
+
+    let orig_img = image::open(&master).unwrap();
+    for i in 1..=12u32 {
+        let copy_p = fake_d_drive
+            .join(format!("Stara_zaloha_{i}"))
+            .join(format!("pes_kopie_{i}.jpg"));
+        fs::create_dir_all(copy_p.parent().unwrap()).unwrap();
+        if i % 3 == 0 {
+            let resized = orig_img.resize_exact(640, 480, image::imageops::FilterType::Triangle);
+            resized.save_with_format(&copy_p, ImageFormat::Jpeg).unwrap();
+        } else {
+            orig_img.save_with_format(&copy_p, ImageFormat::Jpeg).unwrap();
+        }
+        // Každá kopie má odlišný EXIF řetězec -> odlišná velikost souboru i zcela jiný SHA-256!
+        inject_test_exif_app1(&copy_p, 1, 640, 480, &format!("Edited_Copy_Tag_{i}_padding_{}", i * 137));
+    }
+
+    // Výchozí SortConfig nyní používá exact_and_visual, takže všech 12 upravených/zmenšených kopií odfiltruje!
+    let sorter = PhotoSorter::new(SortConfig {
+        source_dirs: vec![fake_d_drive],
+        dest_dir: sorted_e.clone(),
+        primary_mode: "time_only".to_string(),
+        time_format: "Y/M".to_string(),
+        duplicate_action: "skip".to_string(),
+        rename_mode: "date_seq".to_string(),
+        ..SortConfig::default()
+    });
+    let (mut plan, mut stats) = sorter.build_plan(None, None);
+    sorter.execute_plan(&mut plan, &mut stats, None, None);
+
+    assert_eq!(stats.other_found, 0, "Thumbs.db a ._pes.jpg musí být ignorovány");
+    assert_eq!(stats.media_found, 13, "$RECYCLE.BIN, @eaDir a .thumbnails musí být ignorovány");
+    assert_eq!(stats.originals_count, 1, "Z 13 kopií s různým EXIFem/rozlišením smí zůstat jen 1 originál!");
+    assert_eq!(stats.skipped_duplicates, 12);
+    assert_eq!(stats.processed_ok, 1);
 }

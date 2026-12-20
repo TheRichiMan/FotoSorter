@@ -70,6 +70,42 @@ pub fn is_supported_media(path: &Path, include_videos: bool) -> bool {
     is_photo_ext(&ext) || (include_videos && is_video_ext(&ext))
 }
 
+/// Systémové složky, Koš Windows a keše miniatur, které se při výběru celého disku (např. `D:\`) nesmí vtahovat do fotoarchivu!
+pub fn is_ignored_system_dir(dir_name: &str) -> bool {
+    let l = dir_name.trim().to_lowercase();
+    matches!(
+        l.as_str(),
+        "$recycle.bin"
+            | "recycler"
+            | "recycled"
+            | "system volume information"
+            | "$extend"
+            | "config.msi"
+            | "msocache"
+            | "perflogs"
+            | "recovery"
+            | ".trash"
+            | ".trash-1000"
+            | "__macosx"
+            | "@eadir"
+            | ".thumbnails"
+            | ".thumbcache"
+            | ".picasaoriginals"
+    ) || (l.starts_with("found.") && l[6..].chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Systémové pseudosoubory (macOS `._*` resource forky na USB discích, `Thumbs.db`, `desktop.ini`), které nejsou reálné dokumenty ani fotky.
+pub fn is_ignored_system_file(file_name: &str) -> bool {
+    if file_name.starts_with("._") {
+        return true;
+    }
+    let l = file_name.to_lowercase();
+    matches!(
+        l.as_str(),
+        "thumbs.db" | "ehthumbs.db" | "ehthumbs_vista.db" | "desktop.ini" | ".ds_store" | ".picasa.ini"
+    )
+}
+
 /// Najde párové .xmp / .aae sidecar soubory ve stejné složce.
 pub fn find_sidecars_for_media(media_path: &Path) -> Vec<PathBuf> {
     let Some(parent) = media_path.parent() else {

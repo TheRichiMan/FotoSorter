@@ -105,7 +105,19 @@ pub fn compute_full_sha256(path: &Path) -> std::io::Result<String> {
 }
 
 pub fn dhash_from_gray(gray: &GrayImage) -> u64 {
-    let small = image::imageops::resize(gray, 9, 8, FilterType::Triangle);
+    // Kanonická normalizace na max 96 px zajistí 100% shodný dHash bez ohledu na to, zda volající dekódoval 1024 px (kvůli ostrosti) nebo 96 px!
+    let norm_buf;
+    let src = if gray.width() > 96 || gray.height() > 96 {
+        let (gw, gh) = gray.dimensions();
+        let m = gw.max(gh) as f32;
+        let nw = ((gw as f32) * (96.0 / m)).round().max(9.0) as u32;
+        let nh = ((gh as f32) * (96.0 / m)).round().max(8.0) as u32;
+        norm_buf = crate::wic_win32::fast_downscale_gray(gray, nw, nh);
+        &norm_buf
+    } else {
+        gray
+    };
+    let small = image::imageops::resize(src, 9, 8, FilterType::Triangle);
     let raw = small.as_raw();
     let mut bits = 0u64;
     for row in 0..8usize {
@@ -118,7 +130,7 @@ pub fn dhash_from_gray(gray: &GrayImage) -> u64 {
 }
 
 pub fn compute_dhash(path: &Path) -> Option<u64> {
-    let img = crate::wic_win32::decode_gray_fast(path, 128)?;
+    let img = crate::wic_win32::decode_gray_fast(path, 96)?;
     Some(dhash_from_gray(&img))
 }
 

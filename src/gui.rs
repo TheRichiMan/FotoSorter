@@ -1627,6 +1627,25 @@ impl FotoTridicApp {
                                 }
                             });
 
+                        if self.settings.config.duplicate_detection == "exact" {
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.small(
+                                    RichText::new(
+                                        "⚠ Režim „Přesné kopie“ pozná jen 100% shodné bajty — fotky s jiným EXIFem, rozlišením či kompresí propustí!",
+                                    )
+                                    .color(Color32::from_rgb(180, 83, 9)),
+                                );
+                                if ui
+                                    .small_button("✨ Zapnout Přesné + podobné")
+                                    .clicked()
+                                {
+                                    self.settings.config.duplicate_detection =
+                                        "exact_and_visual".to_string();
+                                }
+                            });
+                        }
+
                         ui.add_space(4.0);
                         ui.checkbox(
                             &mut self.settings.config.skip_already_in_dest,

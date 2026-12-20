@@ -18,7 +18,8 @@ use crate::duplicates::{
 use crate::geocoder::sanitize_folder_name;
 use crate::metadata::{
     ext_lower, extract_and_analyze_for_preclean, extract_metadata, find_sidecars_for_media,
-    is_photo_ext, is_raster_ext, is_video_ext, MediaMetadata,
+    is_ignored_system_dir, is_ignored_system_file, is_photo_ext, is_raster_ext, is_video_ext,
+    MediaMetadata,
 };
 use crate::smart_features::norm_path_key;
 use crate::sorter::UNDO_LOG_FILENAME;
@@ -510,7 +511,7 @@ pub fn scan_preclean(
                 };
                 let p = e.path();
                 if ft.is_dir() {
-                    if is_quarantine_dir_name(&fname_s) {
+                    if is_quarantine_dir_name(&fname_s) || is_ignored_system_dir(&fname_s) {
                         continue;
                     }
                     if let Some(aside) = skip_aside {
@@ -519,7 +520,7 @@ pub fn scan_preclean(
                         }
                     }
                     stack.push(p);
-                } else if ft.is_file() {
+                } else if ft.is_file() && !is_ignored_system_file(&fname_s) {
                     let ext = ext_lower(&p);
                     if is_photo_ext(&ext) || (include_videos && is_video_ext(&ext)) {
                         if seen_files.insert(norm_path_key(&p)) {
@@ -958,10 +959,10 @@ fn collect_media_in_dir(dir: &Path, include_videos: bool, recursive: bool) -> Ve
             };
             let p = e.path();
             if ft.is_dir() && recursive {
-                if !is_quarantine_dir_name(&fname_s) {
+                if !is_quarantine_dir_name(&fname_s) && !is_ignored_system_dir(&fname_s) {
                     stack.push(p);
                 }
-            } else if ft.is_file() {
+            } else if ft.is_file() && !is_ignored_system_file(&fname_s) {
                 let ext = ext_lower(&p);
                 if is_photo_ext(&ext) || (include_videos && is_video_ext(&ext)) {
                     out.push(p);
@@ -1001,7 +1002,7 @@ fn scan_dup_subfolders(
             if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 let p = e.path();
                 let nl = e.file_name().to_string_lossy().to_lowercase();
-                if is_quarantine_dir_name(&nl) {
+                if is_quarantine_dir_name(&nl) || is_ignored_system_dir(&nl) {
                     continue;
                 }
                 if nl == dup_l {

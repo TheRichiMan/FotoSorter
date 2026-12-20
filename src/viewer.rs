@@ -20,7 +20,10 @@ use image::RgbaImage;
 
 use crate::cleaner::{action_delete_files_bulk, action_separate_file_aside, QUARANTINE_DIRNAME};
 use crate::geocoder::OfflineGeocoder;
-use crate::metadata::{ext_lower, extract_metadata, is_photo_ext, MediaMetadata};
+use crate::metadata::{
+    ext_lower, extract_metadata, is_ignored_system_dir, is_ignored_system_file, is_photo_ext,
+    MediaMetadata,
+};
 use crate::smart_features::norm_path_key;
 use crate::wic_win32::decode_rgba_for_viewer;
 
@@ -1583,7 +1586,9 @@ fn list_immediate_subdirs(dir: &Path) -> Vec<(PathBuf, String)> {
         for e in rd.flatten() {
             if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 let name = e.file_name().to_string_lossy().to_string();
-                out.push((e.path(), name));
+                if !is_ignored_system_dir(&name) {
+                    out.push((e.path(), name));
+                }
             }
         }
     }
@@ -1597,6 +1602,10 @@ fn collect_photos_in_folder(dir: &Path, include_subfolders: bool) -> Vec<PathBuf
         if let Ok(rd) = fs::read_dir(dir) {
             for e in rd.flatten() {
                 if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    let fname = e.file_name();
+                    if is_ignored_system_file(&fname.to_string_lossy()) {
+                        continue;
+                    }
                     let p = e.path();
                     if is_photo_ext(&ext_lower(&p)) {
                         direct.push(p);
@@ -1621,10 +1630,14 @@ fn collect_photos_in_folder(dir: &Path, include_subfolders: bool) -> Vec<PathBuf
             let Ok(ft) = e.file_type() else {
                 continue;
             };
+            let fname = e.file_name();
+            let fname_s = fname.to_string_lossy();
             let p = e.path();
             if ft.is_dir() {
-                subdirs.push(p);
-            } else if ft.is_file() && is_photo_ext(&ext_lower(&p)) {
+                if !is_ignored_system_dir(&fname_s) {
+                    subdirs.push(p);
+                }
+            } else if ft.is_file() && !is_ignored_system_file(&fname_s) && is_photo_ext(&ext_lower(&p)) {
                 nested.push(p);
             }
         }
@@ -1718,9 +1731,13 @@ pub fn scan_photo_folders_tree(root: &Path, max_folders: usize) -> Vec<FolderEnt
             let Ok(ft) = e.file_type() else {
                 continue;
             };
+            let fname = e.file_name();
+            let fname_s = fname.to_string_lossy();
             if ft.is_dir() {
-                subdirs.push(e.path());
-            } else if ft.is_file() {
+                if !is_ignored_system_dir(&fname_s) {
+                    subdirs.push(e.path());
+                }
+            } else if ft.is_file() && !is_ignored_system_file(&fname_s) {
                 let p = e.path();
                 if is_photo_ext(&ext_lower(&p)) {
                     photo_cnt += 1;

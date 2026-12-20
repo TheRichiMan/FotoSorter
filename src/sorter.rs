@@ -16,8 +16,8 @@ use crate::albums::extract_specific_album_name;
 use crate::duplicates::{compute_partial_hash, DuplicateIndex, MatchType};
 use crate::geocoder::{month_name_cz, sanitize_folder_name, OfflineGeocoder, OfflineLocation};
 use crate::metadata::{
-    ext_lower, extract_and_analyze_single_pass, is_photo_ext, is_sidecar_ext, is_video_ext,
-    parse_google_takeout_json, MediaMetadata,
+    ext_lower, extract_and_analyze_single_pass, is_ignored_system_dir, is_ignored_system_file,
+    is_photo_ext, is_sidecar_ext, is_video_ext, parse_google_takeout_json, MediaMetadata,
 };
 use crate::smart_features::{
     apply_time_shift, classify_screenshot_or_chat, cluster_events_by_time_gap, detect_burst_extras,
@@ -113,7 +113,7 @@ impl Default for SortConfig {
             operation: "copy".to_string(),
             dry_run: false,
 
-            duplicate_detection: "exact".to_string(),
+            duplicate_detection: "exact_and_visual".to_string(),
             duplicate_action: "subfolder".to_string(),
             duplicates_folder_name: "duplikáty".to_string(),
             visual_threshold: 5,
@@ -873,7 +873,7 @@ impl PhotoSorter {
                     let fpath = entry.path();
                     if ft.is_dir() {
                         let fl = fname.to_lowercase();
-                        if fl == "_vyřazené" || fl == "_vyrazene" {
+                        if fl == "_vyřazené" || fl == "_vyrazene" || is_ignored_system_dir(&fname) {
                             continue;
                         }
                         if !(skip_dest_subtree && is_path_inside(&fpath, dest_abs)) {
@@ -881,7 +881,7 @@ impl PhotoSorter {
                         }
                         continue;
                     }
-                    if !ft.is_file() {
+                    if !ft.is_file() || is_ignored_system_file(&fname) {
                         continue;
                     }
 
@@ -1120,14 +1120,16 @@ impl PhotoSorter {
                 };
                 let p = entry.path();
                 if ft.is_dir() {
-                    if skip_folders.contains(&name_str.to_lowercase()) {
+                    if skip_folders.contains(&name_str.to_lowercase())
+                        || is_ignored_system_dir(&name_str)
+                    {
                         continue;
                     }
                     if inbox_roots.iter().any(|ib| is_path_inside(&p, ib)) {
                         continue;
                     }
                     stack.push(p);
-                } else if ft.is_file() {
+                } else if ft.is_file() && !is_ignored_system_file(&name_str) {
                     let ext = ext_lower(&p);
                     let is_vid = is_video_ext(&ext);
                     if is_photo_ext(&ext) || (self.config.include_videos && is_vid) {
