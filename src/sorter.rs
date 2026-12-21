@@ -763,6 +763,7 @@ struct AnalyzedMedia {
     meta: MediaMetadata,
     is_corrupt: bool,
     sharpness: Option<f64>,
+    pixel_h: Option<String>,
     dhash: Option<u64>,
     partial_h: Option<String>,
     full_h: Option<String>,
@@ -1155,16 +1156,16 @@ impl PhotoSorter {
         let done_counter = AtomicUsize::new(0);
         let eta_mutex = Mutex::new(EtaEstimator::new(total));
 
-        let computed: Vec<(PathBuf, u64, bool, Option<u64>)> = existing_files
+        let computed: Vec<(PathBuf, u64, bool, Option<String>, Option<u64>)> = existing_files
             .into_par_iter()
             .map(|(p, sz, is_vid)| {
                 if self.is_cancelled() {
-                    return (p, sz, is_vid, None);
+                    return (p, sz, is_vid, None, None);
                 }
-                let dh = if check_vis && !is_vid {
-                    crate::duplicates::compute_dhash(&p)
+                let (pix_h, dh) = if !is_vid {
+                    crate::duplicates::compute_pixel_signatures(&p, check_vis)
                 } else {
-                    None
+                    (None, None)
                 };
                 let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
                 if done == 1 || done == total || done % 25 == 0 {
@@ -1182,23 +1183,34 @@ impl PhotoSorter {
                                 .map(|n| n.to_string_lossy().to_string())
                                 .unwrap_or_default(),
                             target_rel: "Cílový archiv".to_string(),
-                            status_label: "Kontrola existujícího cíle (pro sloučení)".to_string(),
+                            status_label: "Kontrola existujícího cíle (analýza pixelů)".to_string(),
                             eta_seconds: eta,
                             speed_items_per_sec: spd,
                         });
                     }
                 }
-                (p, sz, is_vid, dh)
+                (p, sz, is_vid, pix_h, dh)
             })
             .collect();
 
         let mut indexed = 0usize;
-        for (p, sz, is_vid, dh) in computed {
+        for (p, sz, is_vid, pix_h, dh) in computed {
             if self.is_cancelled() {
                 break;
             }
             let parent = p.parent().unwrap_or(dest).to_path_buf();
-            dup_index.register_original(p.clone(), parent, p, sz, is_vid, None, None, dh, true);
+            dup_index.register_original(
+                p.clone(),
+                parent,
+                p,
+                sz,
+                is_vid,
+                None,
+                None,
+                pix_h,
+                dh,
+                true,
+            );
             indexed += 1;
         }
         indexed
@@ -1347,19 +1359,21 @@ impl PhotoSorter {
                         meta: dummy,
                         is_corrupt: false,
                         sharpness: None,
+                        pixel_h: None,
                         dhash: None,
                         partial_h: None,
                         full_h: None,
                     };
                 }
 
-                let (mut meta, is_corrupt, sharp, dhash) = extract_and_analyze_single_pass(
+                let (mut meta, is_corrupt, sharp, pixel_h, dhash) = extract_and_analyze_single_pass(
                     &entry.path,
                     use_mtime,
                     Some(entry.size),
                     entry.mtime_secs,
                     need_corrupt,
                     need_blur,
+                    check_dups,
                     check_visual,
                     use_tk,
                     entry.takeout_cand.clone(),
@@ -1414,6 +1428,7 @@ impl PhotoSorter {
                     meta,
                     is_corrupt,
                     sharpness: sharp,
+                    pixel_h,
                     dhash,
                     partial_h,
                     full_h: None,
@@ -1535,6 +1550,7 @@ impl PhotoSorter {
                     item.dhash,
                     item.partial_h.take(),
                     item.full_h.take(),
+                    item.pixel_h.clone(),
                 );
                 item.partial_h = ph;
                 item.full_h = fh;
@@ -1758,6 +1774,7 @@ impl PhotoSorter {
             let mut match_type = None;
             let mut partial_h = item.partial_h;
             let mut full_h = item.full_h;
+            let pixel_h = item.pixel_h;
             let mut dh = item.dhash;
 
             if check_dups {
@@ -1768,6 +1785,7 @@ impl PhotoSorter {
                     dh,
                     partial_h,
                     full_h,
+                    pixel_h.clone(),
                 );
                 partial_h = ph;
                 full_h = fh;
@@ -1906,6 +1924,7 @@ impl PhotoSorter {
                     meta.is_video,
                     partial_h,
                     full_h,
+                    pixel_h,
                     dh,
                     false,
                 );

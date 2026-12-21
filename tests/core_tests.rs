@@ -1005,4 +1005,40 @@ fn test_drive_root_skips_recycle_bin_thumb_caches_and_filters_exif_modified_copi
     assert_eq!(stats.originals_count, 1, "Z 13 kopií s různým EXIFem/rozlišením smí zůstat jen 1 originál!");
     assert_eq!(stats.skipped_duplicates, 12);
     assert_eq!(stats.processed_ok, 1);
+
+    // 3) Ověření čistě pixelové shody: i v režimu "exact" (bez dHash) musí fotka s odlišným EXIFem a jinou velikostí v bajtech
+    // splynout jako 100% přesný pixelový duplikát!
+    let px_dir = tmp.path.join("pixel_exact_src");
+    let px_dst = tmp.path.join("pixel_exact_dst");
+    let px_a = px_dir.join("a.jpg");
+    let px_b = px_dir.join("b_different_exif.jpg");
+    write_sharp_jpeg(&px_a, 640, 480, 44);
+    fs::copy(&px_a, &px_b).unwrap();
+    inject_test_exif_app1(&px_a, 1, 640, 480, "Short");
+    inject_test_exif_app1(
+        &px_b,
+        1,
+        160,
+        120,
+        "Completely_Different_Long_EXIF_Header_Changing_File_Size_And_SHA256",
+    );
+    assert_ne!(
+        fs::metadata(&px_a).unwrap().len(),
+        fs::metadata(&px_b).unwrap().len()
+    );
+
+    let px_sorter = PhotoSorter::new(SortConfig {
+        source_dirs: vec![px_dir],
+        dest_dir: px_dst,
+        primary_mode: "time_only".to_string(),
+        time_format: "Y/M".to_string(),
+        duplicate_detection: "exact".to_string(),
+        duplicate_action: "skip".to_string(),
+        dry_run: true,
+        ..SortConfig::default()
+    });
+    let (_, px_stats) = px_sorter.build_plan(None, None);
+    assert_eq!(px_stats.originals_count, 1);
+    assert_eq!(px_stats.duplicates_exact, 1);
+    assert_eq!(px_stats.skipped_duplicates, 1);
 }

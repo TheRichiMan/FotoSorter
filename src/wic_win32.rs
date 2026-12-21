@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::Path;
 
 use image::{DynamicImage, GrayImage, RgbaImage};
+use sha2::{Digest, Sha256};
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
@@ -307,14 +308,31 @@ pub fn fast_downscale_gray(src: &GrayImage, dst_w: u32, dst_h: u32) -> GrayImage
     GrayImage::from_raw(dw as u32, dh as u32, out).unwrap()
 }
 
+fn compute_pixel_sha256_gray(gray: &GrayImage) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hasher = Sha256::new();
+    hasher.update(gray.width().to_le_bytes());
+    hasher.update(gray.height().to_le_bytes());
+    hasher.update(gray.as_raw());
+    let digest = hasher.finalize();
+    let mut s = String::with_capacity(64);
+    for &b in &digest {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    s
+}
+
 /// Extrémně rychlé dekódování z paměťového bufferu do šedotónu (SIMD zune-jpeg pro JPEG, jinak image / WIC).
-/// Vrací (GrayImage, orig_width, orig_height).
+/// Volitelně přímo v paměti spočítá i přesný SHA-256 nad dekódovanými pixely (zcela nezávislý na EXIF/XMP hlavičce!).
+/// Vrací `(GrayImage, orig_width, orig_height, pixel_sha256)`.
 pub fn decode_gray_from_bytes_or_path(
     bytes: &[u8],
     path: &Path,
     orientation: u32,
     max_side: u32,
-) -> Option<(GrayImage, u32, u32)> {
+    want_pixel_hash: bool,
+) -> Option<(GrayImage, u32, u32, Option<String>)> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -329,6 +347,16 @@ pub fn decode_gray_from_bytes_or_path(
             if let Some((w, h)) = dec.dimensions() {
                 if let Ok(pixels) = dec.decode() {
                     if let Some(mut gray) = GrayImage::from_raw(w as u32, h as u32, pixels) {
+                        let mut oriented = false;
+                        let pix_hash = if want_pixel_hash {
+                            if orientation > 1 {
+                                gray = apply_exif_orientation_gray(gray, orientation);
+                                oriented = true;
+                            }
+                            Some(compute_pixel_sha256_gray(&gray))
+                        } else {
+                            None
+                        };
                         if max_side > 0 {
                             let (gw, gh) = gray.dimensions();
                             let m = gw.max(gh);
@@ -339,11 +367,11 @@ pub fn decode_gray_from_bytes_or_path(
                                 gray = fast_downscale_gray(&gray, nw, nh);
                             }
                         }
-                        if orientation > 1 {
+                        if orientation > 1 && !oriented {
                             gray = apply_exif_orientation_gray(gray, orientation);
                         }
                         let (ow, oh) = oriented_dims(w as u32, h as u32, orientation);
-                        return Some((gray, ow, oh));
+                        return Some((gray, ow, oh, pix_hash));
                     }
                 }
             }
@@ -355,6 +383,16 @@ pub fn decode_gray_from_bytes_or_path(
         if let Ok(dyn_img) = image::load_from_memory(bytes) {
             let (orig_w, orig_h) = (dyn_img.width(), dyn_img.height());
             let mut gray = dyn_img.into_luma8();
+            let mut oriented = false;
+            let pix_hash = if want_pixel_hash {
+                if orientation > 1 {
+                    gray = apply_exif_orientation_gray(gray, orientation);
+                    oriented = true;
+                }
+                Some(compute_pixel_sha256_gray(&gray))
+            } else {
+                None
+            };
             if max_side > 0 {
                 let (gw, gh) = gray.dimensions();
                 let m = gw.max(gh);
@@ -365,16 +403,18 @@ pub fn decode_gray_from_bytes_or_path(
                     gray = fast_downscale_gray(&gray, nw, nh);
                 }
             }
-            if orientation > 1 {
+            if orientation > 1 && !oriented {
                 gray = apply_exif_orientation_gray(gray, orientation);
             }
             let (ow, oh) = oriented_dims(orig_w, orig_h, orientation);
-            return Some((gray, ow, oh));
+            return Some((gray, ow, oh, pix_hash));
         }
     }
 
     // 3) Záložní cesta přes Windows Imaging Component (Apple HEIC/HEIF a RAW formáty)
-    let wic_limit = if max_side > 0 {
+    let wic_limit = if want_pixel_hash {
+        Some(1024)
+    } else if max_side > 0 {
         Some(max_side.max(64))
     } else {
         None
@@ -384,8 +424,23 @@ pub fn decode_gray_from_bytes_or_path(
         if orientation > 1 {
             gray = apply_exif_orientation_gray(gray, orientation);
         }
+        let pix_hash = if want_pixel_hash {
+            Some(compute_pixel_sha256_gray(&gray))
+        } else {
+            None
+        };
+        if max_side > 0 {
+            let (gw, gh) = gray.dimensions();
+            let m = gw.max(gh);
+            if m > max_side {
+                let scale = (max_side as f32) / (m as f32);
+                let nw = ((gw as f32) * scale).round().max(8.0) as u32;
+                let nh = ((gh as f32) * scale).round().max(8.0) as u32;
+                gray = fast_downscale_gray(&gray, nw, nh);
+            }
+        }
         let (ow, oh) = oriented_dims(raw_w, raw_h, orientation);
-        return Some((gray, ow, oh));
+        return Some((gray, ow, oh, pix_hash));
     }
 
     None
@@ -394,7 +449,7 @@ pub fn decode_gray_from_bytes_or_path(
 pub fn decode_gray_fast(path: &Path, max_side: u32) -> Option<GrayImage> {
     let bytes = fs::read(path).ok()?;
     let orientation = crate::metadata::quick_exif_orientation(&bytes);
-    decode_gray_from_bytes_or_path(&bytes, path, orientation, max_side).map(|(g, _, _)| g)
+    decode_gray_from_bytes_or_path(&bytes, path, orientation, max_side, false).map(|(g, _, _, _)| g)
 }
 
 /// Bleskové celočíselné zmenšení RGBA obrázku pro miniatury a filmový pás bez alokace plovoucích mezibufferů.

@@ -134,6 +134,29 @@ pub fn compute_dhash(path: &Path) -> Option<u64> {
     Some(dhash_from_gray(&img))
 }
 
+/// V jednom čtení z disku dekóduje pixely a spočítá jak přesný otisk pixelů (pixel SHA-256 bez EXIFu),
+/// tak 64bitový vizuální otisk (`dHash` pro zmenšené a přeuložené kopie).
+pub fn compute_pixel_signatures(
+    path: &Path,
+    want_visual: bool,
+) -> (Option<String>, Option<u64>) {
+    let Ok(bytes) = std::fs::read(path) else {
+        return (None, None);
+    };
+    let orientation = crate::metadata::quick_exif_orientation(&bytes);
+    let Some((gray, _, _, pix_h)) =
+        crate::wic_win32::decode_gray_from_bytes_or_path(&bytes, path, orientation, 96, true)
+    else {
+        return (None, None);
+    };
+    let dh = if want_visual {
+        Some(dhash_from_gray(&gray))
+    } else {
+        None
+    };
+    (pix_h, dh)
+}
+
 #[derive(Debug, Clone)]
 pub struct IndexedOriginal {
     pub source_path: PathBuf,
@@ -142,6 +165,7 @@ pub struct IndexedOriginal {
     pub file_size: u64,
     pub partial_hash: Option<String>,
     pub full_hash: Option<String>,
+    pub pixel_hash: Option<String>,
     pub dhash: Option<u64>,
     pub from_existing_dest: bool,
 }
@@ -157,6 +181,7 @@ pub struct DuplicateIndex {
     pub visual_threshold: u32,
     entries: Vec<IndexedOriginal>,
     by_size: HashMap<u64, Vec<usize>>,
+    by_pixel_hash: HashMap<String, usize>,
     visual_indices: Vec<usize>,
     buckets: [HashMap<u64, Vec<usize>>; 9],
 }
@@ -168,6 +193,7 @@ impl DuplicateIndex {
             visual_threshold,
             entries: Vec::new(),
             by_size: HashMap::new(),
+            by_pixel_hash: HashMap::new(),
             visual_indices: Vec::new(),
             buckets: std::array::from_fn(|_| HashMap::new()),
         }
@@ -219,9 +245,11 @@ impl DuplicateIndex {
             precomputed_dhash,
             precomputed_partial,
             None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn find_match_with_hashes(
         &mut self,
         path: &Path,
@@ -230,6 +258,7 @@ impl DuplicateIndex {
         precomputed_dhash: Option<u64>,
         precomputed_partial: Option<String>,
         precomputed_full: Option<String>,
+        precomputed_pixel_hash: Option<String>,
     ) -> (
         Option<(IndexedOriginal, MatchType)>,
         Option<String>,
@@ -240,7 +269,7 @@ impl DuplicateIndex {
         let mut full_h: Option<String> = precomputed_full;
         let mut dh = precomputed_dhash;
 
-        // 1) Přesný duplikát (velikost -> 64KB head+tail -> plný SHA-256)
+        // 1a) Přesná binární shoda souboru (pro bleskové přeskočení totožných souborů a videí)
         if let Some(same_size_indices) = self.by_size.get(&file_size).cloned() {
             if partial_h.is_none() {
                 partial_h = compute_partial_hash(path, file_size).ok();
@@ -263,6 +292,20 @@ impl DuplicateIndex {
                             );
                         }
                     }
+                }
+            }
+        }
+
+        // 1b) Přesná shoda dekódovaných PIXELŮ (100% totožný obraz, i když se liší EXIF hlavička, XMP tagy nebo velikost souboru!)
+        if !is_video {
+            if let Some(ref pix_h) = precomputed_pixel_hash {
+                if let Some(&idx) = self.by_pixel_hash.get(pix_h) {
+                    return (
+                        Some((self.entries[idx].clone(), MatchType::Exact)),
+                        partial_h,
+                        full_h,
+                        dh,
+                    );
                 }
             }
         }
@@ -338,6 +381,7 @@ impl DuplicateIndex {
         is_video: bool,
         partial_hash: Option<String>,
         full_hash: Option<String>,
+        pixel_hash: Option<String>,
         mut dhash: Option<u64>,
         from_existing_dest: bool,
     ) -> usize {
@@ -346,6 +390,9 @@ impl DuplicateIndex {
         }
 
         let idx = self.entries.len();
+        if let Some(ref pix_h) = pixel_hash {
+            self.by_pixel_hash.entry(pix_h.clone()).or_insert(idx);
+        }
         self.entries.push(IndexedOriginal {
             source_path,
             target_folder,
@@ -353,6 +400,7 @@ impl DuplicateIndex {
             file_size,
             partial_hash,
             full_hash,
+            pixel_hash,
             dhash,
             from_existing_dest,
         });

@@ -803,11 +803,12 @@ fn finalize_fallbacks(
 }
 
 pub fn extract_metadata(path: &Path, use_mtime_fallback: bool) -> MediaMetadata {
-    let (meta, _, _, _) = extract_and_analyze_single_pass(
+    let (meta, _, _, _, _) = extract_and_analyze_single_pass(
         path,
         use_mtime_fallback,
         None,
         None,
+        false,
         false,
         false,
         false,
@@ -818,10 +819,10 @@ pub fn extract_metadata(path: &Path, use_mtime_fallback: bool) -> MediaMetadata 
     meta
 }
 
-/// Jednoprůchodová extrakce a SIMD analýza:
-/// - Pokud není potřeba dekódovat pixely, přečte POUZE prvních 256 KB hlavičky souboru!
-/// - Pokud je potřeba ostrost / kontrola poškození / dHash, načte soubor jednou do paměti,
-///   vytáhne EXIF i rozměry, dekóduje přímo Luma kanál a spočítá Laplacián i 64bit dHash.
+/// Jednoprůchodová extrakce a SIMD pixelová analýza:
+/// - Pokud není potřeba dekódovat pixely (duplikáty vypnuté), přečte POUZE prvních 256 KB hlavičky souboru!
+/// - Jinak načte soubor jednou do paměti, vytáhne EXIF i rozměry, dekóduje přímo Luma kanál
+///   a spočítá přesný SHA-256 nad pixely, 64bit dHash i ostrost (Laplacián).
 #[allow(clippy::too_many_arguments)]
 pub fn extract_and_analyze_single_pass(
     path: &Path,
@@ -830,11 +831,18 @@ pub fn extract_and_analyze_single_pass(
     known_mtime_secs: Option<i64>,
     check_corrupt: bool,
     compute_blur: bool,
+    compute_pixel_hash: bool,
     compute_visual_hash: bool,
     use_takeout_json: bool,
     takeout_json_cand: Option<PathBuf>,
     check_disk_for_takeout: bool,
-) -> (MediaMetadata, bool, Option<f64>, Option<u64>) {
+) -> (
+    MediaMetadata,
+    bool,
+    Option<f64>,
+    Option<String>,
+    Option<u64>,
+) {
     let ext = ext_lower(path);
     let is_video = is_video_ext(&ext);
     let is_raw = is_raw_ext(&ext);
@@ -886,10 +894,11 @@ pub fn extract_and_analyze_single_pass(
             takeout_json_cand,
             check_disk_for_takeout,
         );
-        return (meta, false, None, None);
+        return (meta, false, None, None, None);
     }
 
-    let need_pixels = is_raster && (check_corrupt || compute_blur || compute_visual_hash);
+    let need_pixels =
+        is_raster && (check_corrupt || compute_blur || compute_pixel_hash || compute_visual_hash);
 
     if !need_pixels {
         // Blesková cesta: čteme jen prvních 256 KB hlavičky souboru (100× méně čtení z disku!)
@@ -926,7 +935,7 @@ pub fn extract_and_analyze_single_pass(
             takeout_json_cand,
             check_disk_for_takeout,
         );
-        return (meta, false, None, None);
+        return (meta, false, None, None, None);
     }
 
     // Jednoprůchodová pixelová analýza v paměti
@@ -951,7 +960,7 @@ pub fn extract_and_analyze_single_pass(
             takeout_json_cand,
             check_disk_for_takeout,
         );
-        return (meta, true, None, None);
+        return (meta, true, None, None, None);
     };
 
     let mut parsed = parse_exif_from_bytes(&bytes);
@@ -959,14 +968,22 @@ pub fn extract_and_analyze_single_pass(
 
     let mut is_corrupt = false;
     let mut sharp_score: Option<f64> = None;
+    let mut pixel_hash_val: Option<String> = None;
     let mut dhash_val: Option<u64> = None;
 
-    match decode_gray_from_bytes_or_path(&bytes, path, parsed.orientation, max_decode_side) {
-        Some((gray, ow, oh)) => {
+    match decode_gray_from_bytes_or_path(
+        &bytes,
+        path,
+        parsed.orientation,
+        max_decode_side,
+        compute_pixel_hash,
+    ) {
+        Some((gray, ow, oh, pix_h)) => {
             if (ow as u64) * (oh as u64) > (parsed.width as u64) * (parsed.height as u64) {
                 parsed.width = ow;
                 parsed.height = oh;
             }
+            pixel_hash_val = pix_h;
             if compute_visual_hash {
                 dhash_val = Some(dhash_from_gray(&gray));
             }
@@ -1010,24 +1027,26 @@ pub fn extract_and_analyze_single_pass(
         check_disk_for_takeout,
     );
 
-    (meta, is_corrupt, sharp_score, dhash_val)
+    (meta, is_corrupt, sharp_score, pixel_hash_val, dhash_val)
 }
 
 /// Specializovaná jednoprůchodová analýza pro Předčištění:
 /// Přečte soubor z disku POUZE JEDNOU a z téhož RAM bufferu spočítá EXIF, 1024px ostrost,
-/// 64bit dHash I přesné hashe (partial + SHA-256, pokud existuje kolize velikosti), takže na USB disku
+/// pixelový SHA-256, 64bit dHash I přesné souborové hashe, takže na USB disku
 /// nedochází k žádnému druhému čtení ani zamrznutí na 100 %!
 pub fn extract_and_analyze_for_preclean(
     path: &Path,
     known_size: u64,
     known_mtime_secs: Option<i64>,
     compute_blur: bool,
+    compute_pixel_hash: bool,
     compute_visual_hash: bool,
     has_size_collision: bool,
 ) -> (
     MediaMetadata,
     bool,
     Option<f64>,
+    Option<String>,
     Option<u64>,
     Option<String>,
     Option<String>,
@@ -1037,14 +1056,15 @@ pub fn extract_and_analyze_for_preclean(
     let is_raw = is_raw_ext(&ext);
     let is_raster = is_raster_ext(&ext);
 
-    let need_pixels = is_raster && (compute_blur || compute_visual_hash);
+    let need_pixels = is_raster && (compute_blur || compute_pixel_hash || compute_visual_hash);
 
     if !need_pixels {
-        let (meta, is_corrupt, sharp, dhash) = extract_and_analyze_single_pass(
+        let (meta, is_corrupt, sharp, pix_h, dhash) = extract_and_analyze_single_pass(
             path,
             true,
             Some(known_size),
             known_mtime_secs,
+            false,
             false,
             false,
             false,
@@ -1057,7 +1077,7 @@ pub fn extract_and_analyze_for_preclean(
         } else {
             None
         };
-        return (meta, is_corrupt, sharp, dhash, partial_h, None);
+        return (meta, is_corrupt, sharp, pix_h, dhash, partial_h, None);
     }
 
     if known_size == 0 {
@@ -1081,7 +1101,7 @@ pub fn extract_and_analyze_for_preclean(
             None,
             false,
         );
-        return (meta, true, None, None, None, None);
+        return (meta, true, None, None, None, None, None);
     }
 
     let Ok(bytes) = fs::read(path) else {
@@ -1105,7 +1125,7 @@ pub fn extract_and_analyze_for_preclean(
             None,
             false,
         );
-        return (meta, true, None, None, None, None);
+        return (meta, true, None, None, None, None, None);
     };
 
     let (partial_h, full_h) = if has_size_collision {
@@ -1121,14 +1141,22 @@ pub fn extract_and_analyze_for_preclean(
     let max_decode_side = if compute_blur { 1024 } else { 96 };
     let mut is_corrupt = false;
     let mut sharp_score: Option<f64> = None;
+    let mut pixel_hash_val: Option<String> = None;
     let mut dhash_val: Option<u64> = None;
 
-    match decode_gray_from_bytes_or_path(&bytes, path, parsed.orientation, max_decode_side) {
-        Some((gray, ow, oh)) => {
+    match decode_gray_from_bytes_or_path(
+        &bytes,
+        path,
+        parsed.orientation,
+        max_decode_side,
+        compute_pixel_hash,
+    ) {
+        Some((gray, ow, oh, pix_h)) => {
             if (ow as u64) * (oh as u64) > (parsed.width as u64) * (parsed.height as u64) {
                 parsed.width = ow;
                 parsed.height = oh;
             }
+            pixel_hash_val = pix_h;
             if compute_visual_hash {
                 dhash_val = Some(dhash_from_gray(&gray));
             }
@@ -1171,5 +1199,13 @@ pub fn extract_and_analyze_for_preclean(
         false,
     );
 
-    (meta, is_corrupt, sharp_score, dhash_val, partial_h, full_h)
+    (
+        meta,
+        is_corrupt,
+        sharp_score,
+        pixel_hash_val,
+        dhash_val,
+        partial_h,
+        full_h,
+    )
 }

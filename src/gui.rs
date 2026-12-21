@@ -1591,8 +1591,8 @@ impl FotoTridicApp {
                                     "cb_dup_det",
                                     &mut self.settings.config.duplicate_detection,
                                     &[
-                                        ("exact", "Přesné kopie (bleskový SHA-256)"),
-                                        ("exact_and_visual", "Přesné + vizuálně podobné fotky (64bit dHash)"),
+                                        ("exact_and_visual", "Analýza pixelů: stejné i přeuložené / zmenšené fotky"),
+                                        ("exact", "Analýza pixelů: jen 100% shodné pixely (ignoruje EXIF)"),
                                         ("off", "Nekontrolovat duplikáty"),
                                     ],
                                 );
@@ -1626,25 +1626,6 @@ impl FotoTridicApp {
                                     ui.end_row();
                                 }
                             });
-
-                        if self.settings.config.duplicate_detection == "exact" {
-                            ui.add_space(3.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.small(
-                                    RichText::new(
-                                        "⚠ Režim „Přesné kopie“ pozná jen 100% shodné bajty — fotky s jiným EXIFem, rozlišením či kompresí propustí!",
-                                    )
-                                    .color(Color32::from_rgb(180, 83, 9)),
-                                );
-                                if ui
-                                    .small_button("✨ Zapnout Přesné + podobné")
-                                    .clicked()
-                                {
-                                    self.settings.config.duplicate_detection =
-                                        "exact_and_visual".to_string();
-                                }
-                            });
-                        }
 
                         ui.add_space(4.0);
                         ui.checkbox(

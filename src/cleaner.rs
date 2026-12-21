@@ -12,8 +12,8 @@ use chrono::NaiveDateTime;
 use rayon::prelude::*;
 
 use crate::duplicates::{
-    compute_dhash, compute_full_sha256, compute_partial_hash, hamming_distance, DuplicateIndex,
-    MatchType,
+    compute_dhash, compute_full_sha256, compute_partial_hash, compute_pixel_signatures,
+    hamming_distance, DuplicateIndex, MatchType,
 };
 use crate::geocoder::sanitize_folder_name;
 use crate::metadata::{
@@ -587,13 +587,14 @@ pub fn scan_preclean(
         meta: MediaMetadata,
         is_corrupt: bool,
         sharpness: Option<f64>,
+        pixel_h: Option<String>,
         dhash: Option<u64>,
         partial_h: Option<String>,
         full_h: Option<String>,
         in_dup: bool,
     }
 
-    // Jednoprůchodová paralelní SIMD analýza na všech jádrech CPU (včetně SHA-256 přímo z paměti bez druhého čtení z disku!)
+    // Jednoprůchodová paralelní SIMD analýza na všech jádrech CPU (včetně pixel SHA-256 i dHash přímo z paměti bez druhého čtení z disku!)
     let mut analyzed: Vec<AnalyzedCleanItem> = all_files
         .into_par_iter()
         .map(|(p, root, sz, mtime)| {
@@ -620,6 +621,7 @@ pub fn scan_preclean(
                     meta: dummy,
                     is_corrupt: false,
                     sharpness: None,
+                    pixel_h: None,
                     dhash: None,
                     partial_h: None,
                     full_h: None,
@@ -630,12 +632,13 @@ pub fn scan_preclean(
             let has_size_collision =
                 find_duplicates && size_freq.get(&sz).copied().unwrap_or(0) >= 2;
 
-            let (meta, is_corrupt, sharpness, dhash, partial_h, full_h) =
+            let (meta, is_corrupt, sharpness, pixel_h, dhash, partial_h, full_h) =
                 extract_and_analyze_for_preclean(
                     &p,
                     sz,
                     mtime,
                     find_blurry,
+                    find_duplicates,
                     want_vis_hash,
                     has_size_collision,
                 );
@@ -663,6 +666,7 @@ pub fn scan_preclean(
                 meta,
                 is_corrupt,
                 sharpness,
+                pixel_h,
                 dhash,
                 partial_h,
                 full_h,
@@ -844,6 +848,7 @@ pub fn scan_preclean(
                     it.dhash,
                     it.partial_h,
                     it.full_h,
+                    it.pixel_h.clone(),
                 );
 
                 if let Some((orig, mt)) = m_opt {
@@ -859,7 +864,7 @@ pub fn scan_preclean(
                                 )
                             });
                         let (lbl, dist) = if mt == MatchType::Exact {
-                            ("Přesný (SHA-256)".to_string(), 0)
+                            ("Přesný (pixely)".to_string(), 0)
                         } else {
                             let d = match (d_out, o_dh) {
                                 (Some(a), Some(b)) => hamming_distance(a, b),
@@ -895,6 +900,7 @@ pub fn scan_preclean(
                         it.meta.is_video,
                         ph,
                         fh,
+                        it.pixel_h,
                         d_out,
                         false,
                     );
@@ -1119,6 +1125,26 @@ fn find_best_original_for_dup(
                             ));
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // 1b) Přesný pixelový duplikát (totožné pixely s rozdílnou EXIF hlavičkou)
+    if !dup_meta.is_video {
+        if let (Some(d_pix), _) = compute_pixel_signatures(dup_path, false) {
+            for cand in candidates {
+                if is_video_ext(&ext_lower(cand)) {
+                    continue;
+                }
+                if compute_pixel_signatures(cand, false).0.as_deref() == Some(d_pix.as_str()) {
+                    let om = extract_metadata(cand, true);
+                    return Some((
+                        cand.clone(),
+                        om,
+                        "Přesný (pixely)".to_string(),
+                        0,
+                    ));
                 }
             }
         }
